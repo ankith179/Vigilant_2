@@ -3,7 +3,38 @@ import re
 
 from parser import called_names, mentions_req, split_clauses
 from retrieval import Search, balance_kinds, rerank
+from config import settings
+from diagnostics import check_python
+from report import enrich
 from rules import criterion_symbols, decide
+
+# 11 agents. Each is a named stage with one job and one place in the
+# flow. Routing is conditional: change impact runs only on changed
+# symbols, the LLM judge inside evidence verification runs only on
+# unresolved or abstained findings, report always runs last.
+AGENTS = (
+    ("requirement", "split requirement into clauses, check obligation",
+     "start, per requirement"),
+    ("code", "AST chunks, symbols, calls, stubs", "ingest"),
+    ("test", "criterion tests, asserted symbols, missing tests", "ingest"),
+    ("retrieval", "RAG: clause BM25 + dense + rerank evidence",
+     "per requirement"),
+    ("graph", "typed KG build, 1-2 hop expansion, stale edges",
+     "per requirement, KG core"),
+    ("traceability", "req-code-test links, candidate vs promoted",
+     "after retrieval and graph"),
+    ("consistency", "deterministic four-axis decision rules",
+     "after traceability"),
+    ("diagnostics", "static, type, dependency and safety checks",
+     "on picked code"),
+    ("change_impact", "changed symbol impact, stale drift, neighbours",
+     "only when changed_ids given"),
+    ("evidence", "verify evidence spans, reconcile, optional LLM judge",
+     "before report; LLM only if unresolved"),
+    ("report", "evidence, KG path, human level, notification, preview",
+     "last, always"),
+)
+AGENT_NAMES = [name for name, _, _ in AGENTS]
 
 # KG reserved-slot merge, tuned on dev splits only (heldout-dev +
 # fresh-dev; pooled R@10 0.772 -> 0.854, complete@10 0.683 -> 0.829
@@ -284,16 +315,25 @@ def build_graph(requirements, code_items, test_items):
 
 
 def investigate(requirements, code_items, test_items, use_kg=True,
-                changed_ids=(), commit="working-tree"):
-    """Clause BM25 -> KG expansion -> rerank -> structural decision.
+                changed_ids=(), commit="working-tree",
+                llm_client=None, use_llm=None):
+    """11-agent flow per requirement, conditional routing.
 
-    use_kg=False runs the matched ablation arm (BM25+rerank, no KG
-    expansion or inference). changed_ids marks symbols MODIFIED_IN
-    commit and stales their old links before deciding.
+    requirement -> code/test facts -> retrieval RAG -> graph KG ->
+    traceability -> consistency rules -> diagnostics -> change
+    impact (only if changed) -> evidence verify (LLM judge only if
+    unresolved/abstained and enabled) -> report human level.
+    use_kg=False is the matched ablation arm. Deterministic rules
+    keep the final decision unless they abstain and a strict-JSON
+    LLM verdict cites real evidence with high confidence.
     """
+    if use_llm is None:
+        use_llm = settings.llm_enabled
     graph = call_graph(code_items, test_items)
     findings = []
     for req in requirements:
+        run = ["requirement", "code", "test", "retrieval", "graph",
+               "traceability", "consistency", "diagnostics"]
         add_requirement(graph, req)
         mode = "rerank" if use_kg else "bm25+rerank"
         ranked = retrieve(req, code_items, test_items, graph, mode=mode)
@@ -305,8 +345,42 @@ def investigate(requirements, code_items, test_items, use_kg=True,
         for edge in structural_links(req, code, tests, ranked,
                                      use_kg=use_kg):
             graph.add(*edge)
-        findings.append(decide(req, code, tests, known_code=code_items,
-                               known_tests=test_items))
+        finding = decide(req, code, tests, known_code=code_items,
+                         known_tests=test_items)
+        checks = []
+        for item in code:
+            lines = item.text.splitlines()
+            while lines and lines[0].startswith(("symbol ", "calls ")):
+                lines.pop(0)
+            checks += check_python(item.path or item.id,
+                                   "\n".join(lines))
+        if changed_ids:
+            run.append("change_impact")
+            finding.kg_path = graph.neighbours(changed_ids[0], hops=2)
+        run.append("evidence")
+        if use_llm and (finding.decision == "unresolved"
+                        or finding.abstained):
+            if llm_client is None:
+                from llm import OllamaClient
+                llm_client = OllamaClient()
+            by_id = {i.id: i for i in code_items + test_items}
+            ranked_items = [by_id[d] for d, _ in ranked[:6]
+                            if d in by_id]
+            verdict = llm_client.judge(req, code + tests or ranked_items)
+            finding.llm = verdict
+            if verdict["decision"] != "unresolved" \
+                    and verdict["confidence"] >= 0.8 \
+                    and verdict["evidence_ids"]:
+                finding.decision = verdict["decision"]
+                finding.axes = verdict["axes"]
+                finding.confidence = verdict["confidence"]
+                finding.abstained = False
+                finding.reason = "llm judge: " + verdict["reason"]
+        run.append("report")
+        enrich(finding, req, code, tests, graph, run)
+        finding.notification["diagnostics"] = checks
+        finding.notification["llm"] = finding.llm
+        findings.append(finding)
     if changed_ids:
         graph.mark_changed(changed_ids, commit)
     return dedupe_findings(findings), graph

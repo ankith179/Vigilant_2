@@ -31,7 +31,8 @@ Current honest result is not 95% yet. See "Measured so far" below.
   req->code->test, or a criterion test calling subject-matching code.
 - Deterministic rules give the final decision (headline plus four
   axes: trace, consistency, test_obligation, contract_authority).
-  LLM only helps judge clauses later; it never overrides rules alone.
+  The LLM judge runs only when rules abstain, cites real evidence,
+  and returns strict JSON; otherwise the finding stays unresolved.
 - Confidence estimates P(all four axes correct). Below 0.55 the
   finding is marked abstained. Abstaining never changes the strict
   decision; it only feeds selective accuracy, reported separately.
@@ -40,6 +41,45 @@ Current honest result is not 95% yet. See "Measured so far" below.
 - Editor use is local first: open a folder, index locally, see
   affected artifacts and possible errors on save. Python core,
   Rust indexer later.
+
+## Agents, RAG, LLM, evidence, human levels
+
+11 agents, each one stage in `agents.py` (`AGENTS` registry):
+requirement (clauses, obligation), code (AST symbols, calls, stubs),
+test (criterion tests, missing tests), retrieval (RAG evidence),
+graph (typed KG, expansion, stale edges), traceability (promoted vs
+candidate links), consistency (four-axis rules), diagnostics (static,
+type, dependency, safety), change impact (only on changed symbols),
+evidence (verify spans, reconcile disagreement, optional LLM judge),
+report (evidence, human level, notification, change preview).
+Conditional routing: change impact only with changed symbols, LLM
+only on unresolved or abstained findings, report always last.
+Unsupported claims without evidence are rejected in reconciliation.
+
+RAG in `retrieval.py`: AST chunks are searched by clause-level BM25
+plus dense vectors (signed hash embeddings by default, real
+embeddings only when VIGILANT_EMBED_MODEL is set and importable),
+then KG counterparts complete code/test evidence in reserved slots,
+then deterministic lexical rerank. Retrieval proposes candidates
+only; promoted KG links and rules decide. RAG does not generate the
+answer by itself.
+
+LLM in `llm.py`: local Ollama, qwen3:8b default, qwen3:14b GPU
+config, temperature 0, seed 0, context 16384 tokens, evidence budget
+12000 chars, timeout 30s, strict JSON with four axes and cited
+evidence ids. Enable with VIGILANT_USE_LLM=1. Timeout, invalid JSON
+or unknown evidence id falls back to unresolved. No API key, no
+secrets, no code execution from model output, no auto edit.
+
+Evidence checked per finding (`report.py`, `models.py`): requirement,
+code and test file, line, symbol, revision, KG path, decision axes,
+confidence, diagnostics and agent trace. Human levels: L0 auto
+proven supported high confidence, L1 notify information, L2 review
+contradicted warning, L3 approve suggested test or fix before
+anything runs or changes, L4 manual unresolved or conflict.
+Notifications carry evidence, KG path, agents, suggested change
+preview and auto_edit false. Suggested changes are previews only;
+a human approves every test run and every code change.
 
 ## Run
 
@@ -51,11 +91,18 @@ python main.py bench                     # C01-C36 fixtures
 python -m pytest -q                      # or run test functions directly
 ```
 
-Optional API, if FastAPI is installed:
+Local web page, standard library only, plain human UI:
 
 ```bash
-uvicorn app:app --reload
+python app.py
+# open http://127.0.0.1:8000
 ```
+
+Upload project zip or files, or paste requirement, code and test.
+Choose qwen3:8b or qwen3:14b only. Results show evidence table,
+agent list and status, human review buttons for L2 review, L3
+approve change or test, and L4 manual unresolved. Download local
+run instructions from the page. No auto edit.
 
 ## Measured so far
 
@@ -126,7 +173,7 @@ net for verify clicks, not a container sandbox for untrusted code.
 Short human file names, Python only for code. No notebooks, no .env.
 
 - `main.py` command line entry, demo and ladder eval
-- `app.py` small API
+- `app.py` plain local web page, upload, evidence, human review
 - `config.py` settings from environment
 - `models.py` artifact and finding records
 - `store.py` SQLite storage
@@ -135,7 +182,10 @@ Short human file names, Python only for code. No notebooks, no .env.
   rules, 1-2 hop capped expansion
 - `retrieval.py` clause BM25 and deterministic lexical rerank
 - `rules.py` deterministic decision rules, confidence, abstain
-- `agents.py` retrieval flow, dedupe, disagreement reconciliation
+- `agents.py` 11 agents, conditional routing, dedupe, reconciliation
+- `llm.py` Ollama qwen3 judge, strict JSON, fallback unresolved
+- `report.py` evidence, human levels L0-L4, notification, previews
+- `heldout.py` held-out real-code evaluation rounds
 - `diagnostics.py` static/type/dependency checks, sandboxed runner,
   performance timing, tool-failure fallback
 - `reader.py` read-only git commits, diff and commit detection

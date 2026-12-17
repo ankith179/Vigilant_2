@@ -64,6 +64,11 @@ def demo():
               "-", finding.reason)
         for line in finding.evidence:
             print("  evidence:", line)
+        print("  human:", finding.human_level,
+              finding.notification.get("action", ""))
+        print("  agents:", ",".join(finding.agents_run))
+        if finding.suggested_change:
+            print("  change:", finding.suggested_change)
     print("graph edges:", len(graph.edges))
     return findings
 
@@ -91,8 +96,8 @@ if __name__ == "__main__":
                         help="cases.jsonl for eval, e.g. freeze-100/cases.jsonl")
     args = parser.parse_args()
     if args.command == "bench":
-        from benchmark import format_benchmark, run_benchmark
-        print(format_benchmark(run_benchmark()))
+        from benchmark import format_ablation, run_ablation
+        print(format_ablation(run_ablation()))
     elif args.command == "eval":
         evaluate(args.path)
     else:

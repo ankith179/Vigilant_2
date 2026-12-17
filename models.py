@@ -41,6 +41,19 @@ class Edge:
 
 
 @dataclass
+class Evidence:
+    """One checked evidence span shown to the human."""
+    id: str
+    kind: str
+    path: str = ""
+    line: int = 0
+    symbol: str = ""
+    revision: str = "working-tree"
+    kg_path: list = field(default_factory=list)
+    text: str = ""
+
+
+@dataclass
 class Finding:
     requirement_id: str
     decision: str  # supported, contradicted, unresolved
@@ -52,3 +65,11 @@ class Finding:
     # True when confidence is below the abstain threshold. The strict
     # decision is unchanged; abstention only feeds selective accuracy.
     abstained: bool = False
+
+    evidence_items: list = field(default_factory=list)
+    kg_path: list = field(default_factory=list)
+    agents_run: list = field(default_factory=list)
+    human_level: str = ""
+    suggested_change: str = ""
+    notification: dict = field(default_factory=dict)
+    llm: dict = field(default_factory=dict)
