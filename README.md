@@ -8,8 +8,15 @@ Current honest result is not 95% yet. See "Measured so far" below.
 
 ## Idea
 
-- Knowledge graph is the core: requirement to code to test links, plus
-  code-to-code and test-to-code call edges used for 1-2 hop expansion.
+- Knowledge graph is the core, typed and separate from retrieval:
+  nodes Requirement, Clause, Symbol, Test, File, Commit, Diagnostic;
+  edges IMPLEMENTS, VERIFIES, CALLS, DEPENDS_ON, MODIFIED_IN, COVERS,
+  DERIVED_FROM, each with provenance (deterministic, heuristic or llm;
+  llm edges are never upgraded) and revision. Stale edges are
+  invalidated on change and never expand or prove. Structural rules:
+  implemented requirement with no VERIFIES path is a test gap; changed
+  symbol with unchanged requirement is stale drift. Expansion is
+  1-2 hops, capped at 50.
 - Retrieval: AST chunks (function/class/method, symbol + docstring +
   calls header), clause-level BM25 queries, KG expansion, then a
   deterministic lexical rerank. The rerank is NOT a cross-encoder
@@ -59,6 +66,7 @@ accuracy; they only show the ladder works and where it is weak.
 rung              R@10   R@50  compl@10  axis-exact  consist  selective  coverage  ECE
 rules-only        0.000  0.000  0.000     0.250       0.417    1.000      0.083     0.178
 bm25              0.237  1.000  0.000     0.300       0.492    0.172      0.775     0.662
+bm25+rerank       0.908  1.000  0.900     0.992       0.992    0.990      0.833     0.198
 bm25+kg           0.338  1.000  0.200     0.425       0.600    0.310      0.833     0.568
 bm25+kg+rerank    0.908  1.000  0.900     0.992       0.992    0.990      0.833     0.198
 oracle            1.000  1.000  1.000     1.000       1.000    1.000      0.833     0.206
@@ -75,14 +83,26 @@ for rerank axis-exact is [0.954, 0.999] on n=120 provisional cases.
 Next steps stay: two-reviewer gold labels, real repository cases, a
 clause judge, and calibration fitted on labelled dev data.
 
-C01-C36 benchmark (`python main.py bench`): pass=24 partial=7 fail=5,
-partial not counted as pass. Link precision/recall/F1 = 0.989.
-Baseline decision match: rules-only 0.111, BM25 0.972, hybrid
-(BM25+KG+rerank) 1.000, graph 1.000; dense and multi-agent are
-not-run (not implemented), never scored. Fails are test execution,
-runtime exception, performance regression, agent disagreement and
-git commit detection; partials include stale-edge invalidation,
-syntax/type, dependency, duplicate findings and tool failure.
+KG ablation, matched arms on identical cases. Freeze-120: KG off
+(bm25+rerank) and KG on (bm25+kg+rerank) tie at Recall@10 0.908,
+complete@10 0.900, axis-exact 0.992; nDCG@10 0.741 off vs 0.743 on.
+The rerank masks the KG on this synthetic set. Before rerank the KG
+helps: bm25 to bm25+kg lifts Recall@10 0.237 to 0.338, complete@10
+0.000 to 0.200, axis-exact 0.300 to 0.425. So KG value is shown
+pre-rerank and in structure, not yet end-to-end after rerank, and
+not on held-out gold.
+
+C01-C36 benchmark (`python main.py bench`, KG on and off): KG on
+pass=28 partial=3 fail=5, link precision/recall/F1 0.969/0.989/0.979
+(TP 93, FP 3, FN 1). KG off pass=22 partial=7 fail=7, link F1 0.042
+(TP 2, FP 0, FN 92; direct req-id links only). Delta: pass +6,
+link F1 +0.937 on authored fixtures, several of them KG-specific
+(indirect test, multi-hop, stale edge, dependency, invalidation),
+so this localizes KG function, not field accuracy. Partial is not
+pass. Baseline decision match: rules-only 0.111, BM25 0.972, hybrid
+1.000, graph 1.000; dense and multi-agent not-run, never scored.
+Fails are test execution, runtime exception, performance regression,
+agent disagreement and git commit detection.
 
 ## Layout
 
@@ -94,7 +114,8 @@ Short human file names, Python only for code. No notebooks, no .env.
 - `models.py` artifact and finding records
 - `store.py` SQLite storage
 - `parser.py` AST chunking, clause splitting, requirement parsing
-- `graph.py` knowledge graph and 1-2 hop expansion
+- `graph.py` typed KG, provenance, stale invalidation, structural
+  rules, 1-2 hop capped expansion
 - `retrieval.py` clause BM25 and deterministic lexical rerank
 - `rules.py` deterministic decision rules, confidence, abstain
 - `agents.py` retrieval flow: BM25, KG expansion, rerank, decide

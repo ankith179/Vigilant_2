@@ -1,62 +1,200 @@
+"""Knowledge graph: typed, provenance-tagged, revision-scoped links.
+
+The KG is the core of Vigilant and is separate from retrieval: search
+proposes candidates, the graph records what is structurally true.
+Canonical directions:
+  Symbol -IMPLEMENTS-> Requirement    Test -VERIFIES-> Symbol/Requirement
+  Symbol -CALLS-> Symbol              Test -COVERS-> Symbol
+  Symbol -DEPENDS_ON-> Symbol/File    Symbol/File -MODIFIED_IN-> Commit
+  Clause -DERIVED_FROM-> Requirement  Symbol -DERIVED_FROM-> File
+  Diagnostic -DERIVED_FROM-> Symbol
+Only promoted, non-stale edges expand or prove anything. Candidate
+(retrieval) and stale (invalidated) edges are kept for audit only.
+"""
 from collections import defaultdict, deque
 
-from models import Edge
+from models import Edge, Node
+
+NODE_TYPES = {"Requirement", "Clause", "Symbol", "Test", "File",
+              "Commit", "Diagnostic"}
+EDGE_TYPES = {"IMPLEMENTS", "VERIFIES", "CALLS", "DEPENDS_ON",
+              "MODIFIED_IN", "COVERS", "DERIVED_FROM", "CANDIDATE"}
+PROVENANCE = {"deterministic", "heuristic", "llm"}
+ALIASES = {"implements": "IMPLEMENTS", "tests": "VERIFIES",
+           "verifies": "VERIFIES", "calls": "CALLS", "covers": "COVERS",
+           "depends_on": "DEPENDS_ON", "imports": "DEPENDS_ON",
+           "modified_in": "MODIFIED_IN", "derived_from": "DERIVED_FROM",
+           "candidate": "CANDIDATE"}
+# Artifact.kind -> node type, for callers that pass parsed items.
+KIND_NODE = {"requirement": "Requirement", "clause": "Clause",
+             "code": "Symbol", "symbol": "Symbol", "test": "Test",
+             "file": "File", "commit": "Commit", "diagnostic": "Diagnostic"}
+
+
+def _infer_type(node_id):
+    text = str(node_id)
+    if text.startswith(("REQ", "req")):
+        return "Requirement"
+    if text.startswith(("test:", "test_")) or ":test_" in text:
+        return "Test"
+    if text.startswith(("commit:", "commit-")):
+        return "Commit"
+    if text.startswith(("diag:", "diagnostic:")):
+        return "Diagnostic"
+    if text.startswith("clause:"):
+        return "Clause"
+    if text.endswith((".py", ".md", ".txt", ".java", ".ts", ".js")):
+        return "File"
+    return "Symbol"
 
 
 class Graph:
-    """Knowledge graph: explicit typed links, separate from retrieval."""
-
     def __init__(self):
+        self.nodes = {}
         self.edges = []
         self.outgoing = defaultdict(list)
         self.incoming = defaultdict(list)
+        self.changed = set()  # symbol ids changed in current revision
+
+    def add_node(self, node_id, node_type=None, name="", revision="working-tree",
+                 **attrs):
+        node_type = node_type or _infer_type(node_id)
+        if node_type not in NODE_TYPES:
+            raise ValueError(f"unknown node type {node_type!r}")
+        node = self.nodes.get(node_id)
+        if node is None:
+            node = Node(node_id, node_type, name or str(node_id), revision, attrs)
+            self.nodes[node_id] = node
+        elif node.type == "Symbol" and node_type != "Symbol":
+            node.type = node_type  # explicit type beats inference
+        return node
+
+    def add_artifact(self, item):
+        node = self.add_node(item.id, KIND_NODE.get(item.kind), item.name,
+                             getattr(item, "revision", "working-tree"),
+                             path=getattr(item, "path", ""),
+                             line=getattr(item, "line", 0))
+        if getattr(item, "path", "") and item.kind in ("code", "test"):
+            self.add_node(item.path, "File", item.path, node.revision)
+            self.add(item.id, item.path, "DERIVED_FROM", 1.0,
+                      f"defined in {item.path}:{item.line}")
+        return node
 
     def add(self, source, target, kind, confidence=1.0, evidence="",
-            status="promoted"):
-        edge = Edge(source, target, kind, confidence, evidence, status)
+            status="promoted", provenance=None, revision="working-tree",
+            source_type=None, target_type=None):
+        kind = ALIASES.get(str(kind).lower(), str(kind).upper())
+        if kind not in EDGE_TYPES:
+            raise ValueError(f"unknown edge type {kind!r}")
+        if provenance is None:
+            provenance = "heuristic" if status == "candidate" else "deterministic"
+        if provenance not in PROVENANCE:
+            raise ValueError(f"unknown provenance {provenance!r}")
+        self.add_node(source, source_type, revision=revision)
+        self.add_node(target, target_type, revision=revision)
+        # Canonical direction: callers often write req->code IMPLEMENTS
+        # and req->test VERIFIES; store symbol/test as the actor.
+        if kind == "IMPLEMENTS" and self.nodes[source].type == "Requirement":
+            source, target = target, source
+        if kind == "VERIFIES" and self.nodes[source].type == "Requirement":
+            source, target = target, source
+        for edge in self.outgoing[source]:  # dedupe, keep strongest
+            if (edge.target, edge.kind, edge.status) == (target, kind, status):
+                edge.confidence = max(edge.confidence, confidence)
+                return edge
+        edge = Edge(source, target, kind, confidence, evidence, status,
+                    provenance, revision)
         self.edges.append(edge)
         self.outgoing[source].append(edge)
         self.incoming[target].append(edge)
         return edge
 
-    def neighbours(self, start, hops=2):
-        """Artifacts reachable within hops, for change impact."""
-        seen = {start}
+    @staticmethod
+    def _active(edge):
+        return edge.status == "promoted"
+
+    def active_edges(self, kind=None):
+        return [e for e in self.edges if self._active(e)
+                and (kind is None or e.kind == kind)]
+
+    def invalidate(self, node_id=None, source=None, target=None, kind=None,
+                   reason="invalidated"):
+        """Mark matching promoted edges stale; they stop expanding/proving."""
+        count = 0
+        for edge in self.edges:
+            if not self._active(edge):
+                continue
+            if node_id and node_id not in (edge.source, edge.target):
+                continue
+            if source and edge.source != source:
+                continue
+            if target and edge.target != target:
+                continue
+            if kind and edge.kind != ALIASES.get(kind.lower(), kind.upper()):
+                continue
+            edge.status = "stale"
+            edge.evidence = f"{edge.evidence} [stale: {reason}]".strip()
+            count += 1
+        return count
+
+    def mark_changed(self, changed_ids, commit="working-tree"):
+        """Record changed symbols; their old links go stale for re-check.
+
+        Adds Symbol -MODIFIED_IN-> Commit. Requirement links touching a
+        changed symbol are invalidated, so a changed symbol with an
+        unchanged requirement surfaces as stale drift, not as support.
+        """
+        self.add_node(commit, "Commit", commit, commit)
+        stale = 0
+        for node_id in changed_ids:
+            self.changed.add(node_id)
+            self.add_node(node_id)
+            stale += self.invalidate(node_id, reason=f"changed in {commit}")
+            self.add(node_id, commit, "MODIFIED_IN", 1.0,
+                     f"changed in {commit}", revision=commit)
+        return stale
+
+    def neighbours(self, start, hops=2, cap=50):
+        """Active artifacts reachable within hops, capped, for impact."""
+        seen, found = {start}, []
         queue = deque([(start, 0)])
-        found = []
-        while queue:
+        while queue and len(found) < cap:
             node, depth = queue.popleft()
             if depth == hops:
                 continue
-            linked = [e.target for e in self.outgoing[node]]
-            linked += [e.source for e in self.incoming[node]]
+            linked = [e.target for e in self.outgoing[node] if self._active(e)]
+            linked += [e.source for e in self.incoming[node] if self._active(e)]
             for nxt in linked:
                 if nxt not in seen:
                     seen.add(nxt)
                     found.append(nxt)
                     queue.append((nxt, depth + 1))
+                    if len(found) >= cap:
+                        break
         return found
 
     def expand(self, seeds, hops=2, cap=50, decay=0.5):
-        """KG expansion of ranked seeds: 1-2 hop neighbours, scored.
+        """KG recall expansion: 1-2 hops from ranked seeds, capped.
 
-        seeds is a list of (id, score). A neighbour found at hop h gets
-        seed_score * decay**h * edge confidence; the best score wins.
-        At most cap new ids are added. Returns ranked (id, score) list
-        including the seeds. This is recall expansion, not evidence by
-        itself: expanded items still go through rerank and rules.
+        Neighbour at hop h scores seed * decay**h * edge confidence;
+        best score wins. Candidate/stale edges never expand. Expanded
+        items are recall only; rerank and rules still decide.
         """
-        best = dict(seeds)
-        frontier = dict(seeds)
-        added = 0
+        hops = max(1, min(2, hops))
+        best, frontier, added = dict(seeds), dict(seeds), 0
         for hop in range(1, hops + 1):
             nxt = {}
             for node, score in frontier.items():
-                # Candidate (retrieval) edges never expand as evidence.
+                # Relevance edges only: file/commit/clause provenance
+                # hubs would connect everything and drown the ranking.
+                skip = {"DERIVED_FROM", "MODIFIED_IN", "CANDIDATE"}
                 edges = [(e.target, e.confidence) for e in self.outgoing[node]
-                         if e.status == "promoted"]
+                         if self._active(e) and e.kind not in skip]
                 edges += [(e.source, e.confidence) for e in self.incoming[node]
-                          if e.status == "promoted"]
+                          if self._active(e) and e.kind not in skip]
+                edges = [(o, c) for o, c in edges
+                         if self.nodes.get(o) is None
+                         or self.nodes[o].type in ("Symbol", "Test")]
                 for other, confidence in edges:
                     value = score * (decay ** hop) * confidence
                     if value > best.get(other, 0.0):
@@ -72,15 +210,44 @@ class Graph:
         return sorted(best.items(), key=lambda item: -item[1])
 
     def path(self, start, goal):
-        """Shortest directed path, used as evidence chain."""
-        queue = deque([(start, [start])])
-        seen = {start}
+        """Shortest directed active path, used as evidence chain."""
+        queue, seen = deque([(start, [start])]), {start}
         while queue:
             node, route = queue.popleft()
             if node == goal:
                 return route
             for edge in self.outgoing[node]:
-                if edge.target not in seen:
+                if self._active(edge) and edge.target not in seen:
                     seen.add(edge.target)
                     queue.append((edge.target, route + [edge.target]))
         return []
+
+    def structural_findings(self):
+        """Deterministic KG rules over active edges.
+
+        test_gap: implemented requirement with no VERIFIES/COVERS path
+        from any test to its symbol or to the requirement itself.
+        stale_drift: changed symbol whose requirement link went stale
+        while the requirement itself did not change.
+        """
+        findings = []
+        verified = {e.target for e in self.active_edges("VERIFIES")}
+        covered = {e.target for e in self.active_edges("COVERS")}
+        for edge in self.active_edges("IMPLEMENTS"):
+            symbol, req = edge.source, edge.target
+            if symbol not in verified and symbol not in covered \
+                    and req not in verified:
+                findings.append({"kind": "test_gap", "requirement": req,
+                                 "symbol": symbol,
+                                 "reason": "no VERIFIES path to test"})
+        for edge in self.edges:
+            if edge.status != "stale" or edge.kind != "IMPLEMENTS":
+                continue
+            if edge.source in self.changed and edge.target not in self.changed:
+                findings.append({"kind": "stale_drift",
+                                 "requirement": edge.target,
+                                 "symbol": edge.source,
+                                 "reason": "symbol changed, requirement unchanged"})
+        # Dedupe identical findings from parallel edges.
+        unique = {tuple(sorted(f.items())): f for f in findings}
+        return list(unique.values())

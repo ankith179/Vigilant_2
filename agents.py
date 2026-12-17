@@ -1,14 +1,20 @@
 from graph import Graph
 import re
 
-from parser import called_names, mentions_req
+from parser import called_names, mentions_req, split_clauses
 from retrieval import Search, rerank
 from rules import decide
 
 
 def call_graph(code_items, test_items):
-    """KG edges from calls only: test->code and code->code."""
+    """Typed KG from parsed facts: nodes, calls, covers, imports."""
     graph = Graph()
+    for item in code_items + test_items:
+        graph.add_artifact(item)
+        for name in re.findall(r"^imports (.+)$", item.text, flags=re.M):
+            for module in name.split():
+                graph.add(item.id, module, "DEPENDS_ON", 1.0,
+                          f"imports {module}", target_type="File")
     by_name = {}
     for item in code_items:
         by_name.setdefault(item.name, []).append(item)
@@ -18,8 +24,14 @@ def call_graph(code_items, test_items):
         for name in called_names(item.text):
             for target in by_name.get(name, []):
                 if target.id != item.id:
-                    kind = "tests" if item.kind == "test" else "calls"
-                    graph.add(item.id, target.id, kind, 1.0, f"{item.name} calls {name}")
+                    if item.kind == "test":
+                        graph.add(item.id, target.id, "VERIFIES", 1.0,
+                                  f"{item.name} calls {name}")
+                        graph.add(item.id, target.id, "COVERS", 1.0,
+                                  f"{item.name} covers {name}")
+                    else:
+                        graph.add(item.id, target.id, "CALLS", 1.0,
+                                  f"{item.name} calls {name}")
     return graph
 
 
@@ -27,9 +39,9 @@ def retrieve(requirement, code_items, test_items, graph=None, mode="rerank",
              limit=50):
     """Ranked evidence ids for one requirement.
 
-    mode bm25: clause-level BM25. kg: BM25 seeds expanded 1-2 hops in
-    the call graph (cap 50). rerank: KG result through the deterministic
-    lexical rerank (not a cross-encoder model).
+    Modes: bm25 (clause BM25), bm25+rerank (KG off ablation arm),
+    kg (BM25 + 1-2 hop KG expansion, cap 50), rerank (KG + rerank,
+    the full system). Rerank is lexical, not a cross-encoder model.
     """
     items = code_items + test_items
     documents = {item.id: item.text for item in items}
@@ -37,6 +49,8 @@ def retrieve(requirement, code_items, test_items, graph=None, mode="rerank",
     ranked = search.search(requirement.text, limit=limit, clauses=True)
     if mode == "bm25":
         return ranked
+    if mode == "bm25+rerank":  # KG off: same rerank, no expansion
+        return rerank(requirement.text, ranked, documents, limit=limit)
     graph = graph or call_graph(code_items, test_items)
     # Normalise BM25 to [0, 1] first, else raw scores dwarf the decayed
     # KG expansion scores and expansion can never change the ranking.
@@ -73,72 +87,95 @@ def pick_evidence(ranked, code_items, test_items, per_kind=3, floor=0.3):
     return code, tests
 
 
-def structural_links(requirement, code_items, test_items, ranked=None):
-    """Promoted structural edges plus candidate retrieval edges.
 
-    Promoted: exact req-id mention, real test/code calls, and the
-    transitive req->code->test chain through a req-id link. Retrieval
-    matches are candidate status only and never coverage evidence.
-    Returns (source, target, kind, confidence, evidence, status).
+def structural_links(requirement, code_items, test_items, ranked=None,
+                     use_kg=True):
+    """Typed structural edges plus candidate retrieval edges.
+
+    Deterministic: exact req-id mention, real test/code calls.
+    Heuristic: criterion-test and transitive req->code->test links.
+    Retrieval matches are candidate/heuristic, never coverage.
+    use_kg=False is the ablation arm: direct req-id links only, no
+    call/transitive/criterion inference. Returns tuples
+    (source, target, kind, confidence, evidence, status, provenance);
+    graph.add stores them in canonical direction.
     """
     edges, promoted_targets = [], set()
     by_id = {i.id: i for i in code_items + test_items}
     for item in code_items + test_items:
         if mentions_req(item.text, requirement.id):
-            kind = "tests" if item.kind == "test" else "implements"
+            kind = "VERIFIES" if item.kind == "test" else "IMPLEMENTS"
             edges.append((requirement.id, item.id, kind, 0.95,
-                          f"mentions {requirement.id}", "promoted"))
+                          f"mentions {requirement.id}", "promoted",
+                          "deterministic"))
             promoted_targets.add(item.id)
-    code_by_name = {}
-    for item in code_items:
-        code_by_name.setdefault(item.name, []).append(item)
-        for alias in re.findall(r"alias (\w+) = \w+", item.text):
-            code_by_name.setdefault(alias, []).append(item)
-    for item in code_items + test_items:
-        for name in called_names(item.text):
-            for target in code_by_name.get(name, []):
-                if target.id != item.id:
-                    kind = "tests" if item.kind == "test" else "calls"
-                    edges.append((item.id, target.id, kind, 1.0,
-                                  f"{item.name} calls {name}", "promoted"))
-    # Criterion-test promotion: a test asserting a call to code whose
-    # text shares the requirement subject promotes req->code/test.
-    # Token overlap alone (no asserting call) stays candidate.
-    from retrieval import words as _words
-    subject = {w for w in _words(requirement.text)
-               if len(w) > 3 and w not in ("must", "shall", "system",
-                                           "when", "exceeds", "required")}
-    for item in test_items:
-        if "assert" not in item.text:
-            continue
-        for name in called_names(item.text):
-            for target in code_by_name.get(name, []):
-                if subject & set(_words(target.text)):
-                    for src, dst, kind in ((requirement.id, target.id, "implements"),
-                                           (requirement.id, item.id, "tests")):
-                        if dst not in promoted_targets:
-                            edges.append((src, dst, kind, 0.85,
-                                          "criterion test calls subject-matching code",
-                                          "promoted"))
-                            promoted_targets.add(dst)
-    linked_code = {t for _, t, k, *_ in edges
-                   if k == "implements"}
-    for source, target, kind, *_ in list(edges):
-        if kind == "tests" and target in linked_code and source in by_id:
-            edges.append((requirement.id, source, "tests", 0.9,
-                          "transitive req->code->test", "promoted"))
-            promoted_targets.add(source)
+    if use_kg:
+        code_by_name = {}
+        for item in code_items:
+            code_by_name.setdefault(item.name, []).append(item)
+            for alias in re.findall(r"alias (\w+) = \w+", item.text):
+                code_by_name.setdefault(alias, []).append(item)
+        for item in code_items + test_items:
+            for name in called_names(item.text):
+                for target in code_by_name.get(name, []):
+                    if target.id != item.id:
+                        kind = "VERIFIES" if item.kind == "test" else "CALLS"
+                        edges.append((item.id, target.id, kind, 1.0,
+                                      f"{item.name} calls {name}",
+                                      "promoted", "deterministic"))
+                        if item.kind == "test":
+                            edges.append((item.id, target.id, "COVERS", 1.0,
+                                          f"{item.name} covers {name}",
+                                          "promoted", "deterministic"))
+        # Criterion-test promotion: asserting call to subject-matching
+        # code. Token overlap alone (no asserting call) stays candidate.
+        from retrieval import words as _words
+        subject = {w for w in _words(requirement.text)
+                   if len(w) > 3 and w not in ("must", "shall", "system",
+                                               "when", "exceeds", "required")}
+        for item in test_items:
+            if "assert" not in item.text:
+                continue
+            for name in called_names(item.text):
+                for target in code_by_name.get(name, []):
+                    if subject & set(_words(target.text)):
+                        for src, dst, kind in (
+                                (requirement.id, target.id, "IMPLEMENTS"),
+                                (requirement.id, item.id, "VERIFIES")):
+                            if dst not in promoted_targets:
+                                edges.append((src, dst, kind, 0.85,
+                                              "criterion test calls "
+                                              "subject-matching code",
+                                              "promoted", "heuristic"))
+                                promoted_targets.add(dst)
+        linked_code = {t for _, t, k, *_ in edges if k == "IMPLEMENTS"}
+        for source, target, kind, *_ in list(edges):
+            if kind == "VERIFIES" and target in linked_code and source in by_id:
+                edges.append((requirement.id, source, "VERIFIES", 0.9,
+                              "transitive req->code->test", "promoted",
+                              "heuristic"))
+                promoted_targets.add(source)
     for doc_id, score in (ranked or [])[:10]:
         if doc_id in by_id and doc_id not in promoted_targets and score > 0:
-            edges.append((requirement.id, doc_id, "candidate",
+            edges.append((requirement.id, doc_id, "CANDIDATE",
                           min(score, 0.49),
                           "retrieval match (candidate only, not coverage)",
-                          "candidate"))
+                          "candidate", "heuristic"))
     return edges
 
 
-def expand_picks(code, tests, graph, code_items, test_items, cap=6):
-    """Add promoted KG neighbours of picks (test<->code counterparts)."""
+def expand_picks(code, tests, graph, code_items, test_items, cap=6,
+                 ranked=None, floor=0.3):
+    """Add promoted KG neighbours of picks (test<->code counterparts).
+
+    With ranked given, a neighbour must also clear floor * best score,
+    so KG expansion cannot drag in a test retrieval already rejected.
+    """
+    allowed = None
+    if ranked:
+        best = max(score for _, score in ranked) or 1.0
+        allowed = {doc_id for doc_id, score in ranked
+                   if score >= floor * best}
     by_id = {i.id: i for i in code_items + test_items}
     have = {i.id for i in code + tests}
     for item in list(code[:2] + tests[:2]):  # top picks only
@@ -150,6 +187,8 @@ def expand_picks(code, tests, graph, code_items, test_items, cap=6):
             other = by_id.get(doc_id)
             if other is None or doc_id in have:
                 continue
+            if allowed is not None and doc_id not in allowed:
+                continue
             bucket = tests if other.kind == "test" else code
             if len(bucket) < cap:
                 bucket.append(other)
@@ -157,26 +196,53 @@ def expand_picks(code, tests, graph, code_items, test_items, cap=6):
     return code, tests
 
 
+def add_requirement(graph, requirement):
+    """Requirement + Clause nodes, Clause -DERIVED_FROM-> Requirement."""
+    graph.add_artifact(requirement)
+    for index, clause in enumerate(split_clauses(requirement.text), 1):
+        clause_id = f"clause:{requirement.id}:{index}"
+        graph.add_node(clause_id, "Clause", clause[:60],
+                       requirement.revision)
+        graph.add(clause_id, requirement.id, "DERIVED_FROM", 1.0,
+                  "clause split of requirement")
+    return graph
+
+
 def build_graph(requirements, code_items, test_items):
     graph = call_graph(code_items, test_items)
     for req in requirements:
+        add_requirement(graph, req)
         ranked = retrieve(req, code_items, test_items, graph)
         for edge in structural_links(req, code_items, test_items, ranked):
-            if edge[2] in ("candidate", "implements") or edge[0] == req.id:
+            if edge[2] in ("CANDIDATE", "IMPLEMENTS") or edge[0] == req.id:
                 graph.add(*edge)
     return graph
 
 
-def investigate(requirements, code_items, test_items):
-    """Clause BM25 -> KG expansion -> rerank -> structural decision."""
+def investigate(requirements, code_items, test_items, use_kg=True,
+                changed_ids=(), commit="working-tree"):
+    """Clause BM25 -> KG expansion -> rerank -> structural decision.
+
+    use_kg=False runs the matched ablation arm (BM25+rerank, no KG
+    expansion or inference). changed_ids marks symbols MODIFIED_IN
+    commit and stales their old links before deciding.
+    """
     graph = call_graph(code_items, test_items)
     findings = []
     for req in requirements:
-        ranked = retrieve(req, code_items, test_items, graph, mode="rerank")
+        add_requirement(graph, req)
+        mode = "rerank" if use_kg else "bm25+rerank"
+        ranked = retrieve(req, code_items, test_items, graph, mode=mode)
         code, tests = pick_evidence(ranked, code_items, test_items)
-        code, tests = expand_picks(code, tests, graph, code_items, test_items)
-        for edge in structural_links(req, code, tests, ranked):
+        if use_kg:
+            code, tests = expand_picks(code, tests, graph,
+                                       code_items, test_items,
+                                       ranked=ranked)
+        for edge in structural_links(req, code, tests, ranked,
+                                     use_kg=use_kg):
             graph.add(*edge)
         findings.append(decide(req, code, tests, known_code=code_items,
                                known_tests=test_items))
+    if changed_ids:
+        graph.mark_changed(changed_ids, commit)
     return findings, graph

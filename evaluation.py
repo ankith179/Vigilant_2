@@ -10,7 +10,8 @@ from parser import chunk_python
 from rules import ABSTAIN_THRESHOLD, decide
 
 AXES = ("trace", "consistency", "test_obligation", "contract_authority")
-RUNGS = ("rules-only", "bm25", "bm25+kg", "bm25+kg+rerank", "oracle")
+RUNGS = ("rules-only", "bm25", "bm25+rerank", "bm25+kg",
+         "bm25+kg+rerank", "oracle")  # bm25+rerank = KG off arm
 
 
 def exact_match(predicted, expected):
@@ -227,6 +228,8 @@ def run_ladder(cases):
         ranked_by_rung = {
             "rules-only": [],
             "bm25": retrieve(requirement, code_items, test_items, graph, "bm25"),
+            "bm25+rerank": retrieve(requirement, code_items, test_items,
+                                    graph, "bm25+rerank"),
             "bm25+kg": retrieve(requirement, code_items, test_items, graph, "kg"),
             "bm25+kg+rerank": retrieve(requirement, code_items, test_items,
                                        graph, "rerank"),
@@ -246,7 +249,8 @@ def run_ladder(cases):
                 code, tests = pick_evidence(ranked, code_items, test_items)
                 if rung in ("bm25+kg", "bm25+kg+rerank"):
                     code, tests = expand_picks(code, tests, graph,
-                                               code_items, test_items)
+                                               code_items, test_items,
+                                               ranked=ranked)
             if rung == "rules-only":
                 finding = decide(requirement, [], [], evidence_given=False)
             else:

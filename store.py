@@ -15,8 +15,14 @@ class Store:
         )
         self.db.execute(
             "create table if not exists edges "
-            "(source text, target text, kind text, confidence real, evidence text)"
+            "(source text, target text, kind text, confidence real, evidence text, "
+            "status text, provenance text, revision text)"
         )
+        for column in ("provenance", "revision"):  # older stores
+            try:
+                self.db.execute(f"alter table edges add column {column} text")
+            except sqlite3.OperationalError:
+                pass
 
     def add_artifact(self, item: Artifact):
         self.db.execute(
@@ -27,8 +33,9 @@ class Store:
 
     def add_edge(self, edge: Edge):
         self.db.execute(
-            "insert into edges values (?, ?, ?, ?, ?)",
-            (edge.source, edge.target, edge.kind, edge.confidence, edge.evidence),
+            "insert into edges values (?, ?, ?, ?, ?, ?, ?, ?)",
+            (edge.source, edge.target, edge.kind, edge.confidence,
+             edge.evidence, edge.status, edge.provenance, edge.revision),
         )
         self.db.commit()
 
@@ -42,5 +49,8 @@ class Store:
         return [Artifact(*row) for row in rows]
 
     def edges(self):
-        rows = self.db.execute("select * from edges").fetchall()
+        rows = self.db.execute(
+            "select source, target, kind, confidence, evidence, status, "
+            "coalesce(provenance, 'deterministic'), "
+            "coalesce(revision, 'working-tree') from edges").fetchall()
         return [Edge(*row) for row in rows]

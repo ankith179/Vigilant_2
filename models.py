@@ -13,15 +13,31 @@ class Artifact:
 
 
 @dataclass
+class Node:
+    """Typed knowledge-graph node, separate from the vector index."""
+
+    id: str
+    type: str  # Requirement, Clause, Symbol, Test, File, Commit, Diagnostic
+    name: str = ""
+    revision: str = "working-tree"
+    attrs: dict = field(default_factory=dict)
+
+
+@dataclass
 class Edge:
     source: str
     target: str
-    kind: str  # implements, tests, calls, imports, affects, candidate
+    kind: str  # IMPLEMENTS, VERIFIES, CALLS, DEPENDS_ON, MODIFIED_IN,
+    # COVERS, DERIVED_FROM, CANDIDATE
     confidence: float = 1.0
     evidence: str = ""
     # promoted = structural evidence; candidate = retrieval/token
-    # overlap only, never counts as coverage evidence.
+    # overlap only, never coverage; stale = invalidated, never used.
     status: str = "promoted"
+    # deterministic = parsed fact; heuristic = inferred link;
+    # llm = model-proposed, never upgraded to deterministic.
+    provenance: str = "deterministic"
+    revision: str = "working-tree"
 
 
 @dataclass
