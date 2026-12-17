@@ -245,4 +245,49 @@ def investigate(requirements, code_items, test_items, use_kg=True,
                                known_tests=test_items))
     if changed_ids:
         graph.mark_changed(changed_ids, commit)
-    return findings, graph
+    return dedupe_findings(findings), graph
+
+
+def dedupe_findings(findings):
+    """Merge identical findings, keeping all evidence, order stable."""
+    merged, order = {}, []
+    for finding in findings:
+        key = (finding.requirement_id, finding.decision, finding.reason)
+        if key not in merged:
+            merged[key] = finding
+            order.append(key)
+        else:
+            kept = merged[key]
+            kept.evidence = list(dict.fromkeys(
+                kept.evidence + finding.evidence))
+            kept.confidence = max(kept.confidence, finding.confidence)
+    return [merged[key] for key in order]
+
+
+def reconcile(findings):
+    """Deterministic agent-disagreement reconciliation.
+
+    Findings without evidence are unsupported and rejected. The rest
+    vote by confidence; a clear winner is reported with the conflict
+    noted, a tie stays unresolved for a human. No LLM needed.
+    """
+    supported = [f for f in findings if f.evidence]
+    rejected = len(findings) - len(supported)
+    if not supported:
+        return {"decision": "unresolved", "conflict": True,
+                "reason": "all agent claims unsupported, rejected",
+                "rejected": rejected, "votes": {}}
+    votes = {}
+    for finding in supported:
+        votes[finding.decision] = votes.get(finding.decision, 0.0) + \
+            max(finding.confidence, 0.1)
+    ranked = sorted(votes.items(), key=lambda item: -item[1])
+    conflict = len(ranked) > 1
+    if conflict and ranked[0][1] - ranked[1][1] < 0.2:
+        return {"decision": "unresolved", "conflict": True,
+                "reason": "agents disagree, no clear winner, human review",
+                "rejected": rejected, "votes": votes}
+    return {"decision": ranked[0][0], "conflict": conflict,
+            "reason": "evidence-backed vote" +
+                      (" after agent disagreement" if conflict else ""),
+            "rejected": rejected, "votes": votes}

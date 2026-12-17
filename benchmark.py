@@ -5,9 +5,11 @@ Cases needing capabilities the product does not have yet (test
 execution, git ingest, multi-agent/LLM, dense retrieval) report
 fail/not-run honestly instead of a fabricated score.
 """
-from agents import (call_graph, expand_picks, investigate, pick_evidence,
-                    retrieve, structural_links)
-from diagnostics import check_python
+from agents import (call_graph, dedupe_findings, expand_picks, investigate,
+                    pick_evidence, reconcile, retrieve, structural_links)
+from diagnostics import (check_performance, check_python, run_code,
+                         run_tests, run_with_fallback)
+from models import Finding
 from graph import Graph
 from models import Artifact
 from parser import parse_file, parse_python, parse_requirements
@@ -101,22 +103,17 @@ def cases():
               test=TEST.replace("check_invoice", "check_invoice_1"),
               decision="unresolved", links=set()),
         _case("C24", "stale graph edge", check=lambda c: _stale_edge(c)),
-        _case("C25", "test failure", check=lambda c: (
-            "fail", "no test execution runner in product (not-run)")),
-        _case("C26", "runtime exception", check=lambda c: (
-            "fail", "no runtime execution in product (not-run)")),
-        _case("C27", "performance regression", check=lambda c: (
-            "fail", "no performance tracking in product (not-run)")),
+        _case("C25", "test failure", check=lambda c: _test_failure()),
+        _case("C26", "runtime exception", check=lambda c: _runtime()),
+        _case("C27", "performance regression", check=lambda c: _perf()),
         _case("C28", "syntax/type", check=lambda c: _syntax_type()),
         _case("C29", "dependency", check=lambda c: _dependency(c)),
         _case("C30", "code quality/security", check=lambda c: _security()),
-        _case("C31", "agent disagreement", check=lambda c: (
-            "fail", "no multi-agent/LLM judge in product (not-run)")),
+        _case("C31", "agent disagreement", check=lambda c: _disagree()),
         _case("C32", "unsupported claim", req=vague, decision="unresolved",
               links=set()),
         _case("C33", "duplicate findings", check=lambda c: _duplicates(c)),
-        _case("C34", "git commit detection", check=lambda c: (
-            "fail", "no git ingest in product (not-run)")),
+        _case("C34", "git commit detection", check=lambda c: _git_case()),
         _case("C35", "agent/tool failure", check=lambda c: _tool_failure()),
         _case("C36", "relationship invalidation",
               check=lambda c: _invalidation(c)),
@@ -217,9 +214,11 @@ def _stale_edge(case=None):
 
 
 def _syntax_type():
-    _, problems = parse_file("x.py", "def broken(:\n")
-    return ("partial" if problems else "fail",
-            "syntax error recorded; no type checking")
+    _, syntax = parse_file("x.py", "def broken(:\n")
+    typed = check_python("x.py", "def add(x: int) -> int:\n    return 'no'\n")
+    ok = bool(syntax) and any("type error" in p for p in typed)
+    return ("pass" if ok else "fail",
+            f"syntax={len(syntax)} type={typed}")
 
 
 def _dependency(case=None):
@@ -242,16 +241,20 @@ def _duplicates(case):
     findings, _ = investigate([case["req"], case["req"]],
                               case["code"], case["tests"],
                               use_kg=case.get("kg", True))
-    same = len(findings) == 2 and findings[0].decision == findings[1].decision
-    return ("partial" if same else "fail",
-            "duplicate findings identical but not deduplicated by product")
+    ok = len(findings) == 1 and len(dedupe_findings(findings * 2)) == 1
+    return ("pass" if ok else "fail",
+            f"findings after dedupe={len(findings)} evidence kept")
 
 
 def _tool_failure():
     items, problems = parse_file("x.py", "def broken(:\n")
-    ok = items == [] and bool(problems)
-    return ("partial" if ok else "fail",
-            "bad input recorded gracefully; no tool-failure recovery")
+    def broken_tool():
+        raise RuntimeError("llm unavailable")
+    recovered = run_with_fallback(broken_tool, lambda: "rules-only result")
+    ok = items == [] and bool(problems) and \
+        recovered["status"] == "recovered"
+    return ("pass" if ok else "fail",
+            f"fallback={recovered['status']} errors={recovered['errors']}")
 
 
 def _invalidation(case):
@@ -273,6 +276,77 @@ def _invalidation(case):
     ok = detected and stale >= 1 and bool(drift)
     return ("pass" if ok else "fail"), \
         f"stale edges={stale} stale_drift={bool(drift)}"
+
+
+def _test_failure():
+    source = ("def check(v):\n    return v > 9\n"
+              "def test_limit():\n    assert check(10) is False\n"
+              "def test_ok():\n    assert check(10) is True\n")
+    result = run_tests(source)
+    failed = [t["name"] for t in result["tests"] if t["status"] == "fail"]
+    ok = result["status"] == "fail" and failed == ["test_limit"]
+    return ("pass" if ok else "fail",
+            f"sandbox tests={result['tests']} failed={failed}")
+
+
+def _runtime():
+    result = run_code("def boom():\n    raise ValueError('bad invoice')\n"
+                      "boom()\n")
+    ok = result["status"] == "fail" and "ValueError" in result["output"] \
+        and "case.py" in result["output"]
+    return ("pass" if ok else "fail",
+            "exception captured with traceback" if ok else result["output"])
+
+
+def _perf():
+    fast = run_code("print(sum(range(1000)))")
+    slow = check_performance(
+        "import time\ntime.sleep(0.3)\nprint('done')",
+        baseline_seconds=max(fast["seconds"], 0.01), repeats=2)
+    ok = slow["status"] == "regression"
+    return ("pass" if ok else "fail",
+            f"median={slow['median']}s baseline={slow['baseline']}s "
+            f"limit={slow['limit']}s status={slow['status']}")
+
+
+def _disagree():
+    findings = [
+        Finding("REQ-1", "supported", "code and test agree",
+                ["case.py:1 check_invoice"], 0.9),
+        Finding("REQ-1", "contradicted", "test looks stale",
+                ["t.py:1 test_invoice_limit"], 0.4),
+        Finding("REQ-1", "contradicted", "no evidence claim", [], 0.99),
+    ]
+    result = reconcile(findings)
+    ok = result["decision"] == "supported" and result["conflict"] \
+        and result["rejected"] == 1
+    return ("pass" if ok else "fail",
+            f"decision={result['decision']} conflict={result['conflict']} "
+            f"rejected={result['rejected']} votes={result['votes']}")
+
+
+def _git_case():
+    import os
+    import subprocess
+    import tempfile
+    from reader import detect_commit, head
+    with tempfile.TemporaryDirectory(prefix="vigilant-git-") as folder:
+        def git(*args):
+            subprocess.run(["git", "-C", folder, *args], check=True,
+                           capture_output=True, text=True)
+        git("init", "-q")
+        git("config", "user.email", "vigilant@example.invalid")
+        git("config", "user.name", "Vigilant Test")
+        path = os.path.join(folder, "case.py")
+        open(path, "w").write("def check(v):\n    return v > 9\n")
+        git("add", "case.py"); git("commit", "-qm", "first")
+        known = head(folder)
+        open(path, "w").write("def check(v):\n    return v > 12\n")
+        git("add", "case.py"); git("commit", "-qm", "change limit")
+        found = detect_commit(folder, known)
+    ok = found["changed"] and [f["path"] for f in found["files"]] == ["case.py"]
+    return ("pass" if ok else "fail",
+            f"commit detected files={found['files']}")
 
 
 def _predicted_links(case, use_kg=True):

@@ -93,16 +93,17 @@ pre-rerank and in structure, not yet end-to-end after rerank, and
 not on held-out gold.
 
 C01-C36 benchmark (`python main.py bench`, KG on and off): KG on
-pass=28 partial=3 fail=5, link precision/recall/F1 0.969/0.989/0.979
-(TP 93, FP 3, FN 1). KG off pass=22 partial=7 fail=7, link F1 0.042
+pass=36 partial=0 fail=0, link precision/recall/F1 0.969/0.989/0.979
+(TP 93, FP 3, FN 1). KG off pass=30 partial=4 fail=2, link F1 0.042
 (TP 2, FP 0, FN 92; direct req-id links only). Delta: pass +6,
 link F1 +0.937 on authored fixtures, several of them KG-specific
 (indirect test, multi-hop, stale edge, dependency, invalidation),
-so this localizes KG function, not field accuracy. Partial is not
-pass. Baseline decision match: rules-only 0.111, BM25 0.972, hybrid
-1.000, graph 1.000; dense and multi-agent not-run, never scored.
-Fails are test execution, runtime exception, performance regression,
-agent disagreement and git commit detection.
+so this localizes function, not field accuracy. Partial is not pass.
+Baseline decision match: rules-only 0.111, BM25 0.972, hybrid 1.000,
+graph 1.000; dense and multi-agent not-run, never scored. Runtime
+cases run controlled fixtures in a subprocess with timeout, resource
+limits, no inherited secrets and sockets disabled; that is a safety
+net for verify clicks, not a container sandbox for untrusted code.
 
 ## Layout
 
@@ -118,8 +119,10 @@ Short human file names, Python only for code. No notebooks, no .env.
   rules, 1-2 hop capped expansion
 - `retrieval.py` clause BM25 and deterministic lexical rerank
 - `rules.py` deterministic decision rules, confidence, abstain
-- `agents.py` retrieval flow: BM25, KG expansion, rerank, decide
-- `diagnostics.py` static check helpers
+- `agents.py` retrieval flow, dedupe, disagreement reconciliation
+- `diagnostics.py` static/type/dependency checks, sandboxed runner,
+  performance timing, tool-failure fallback
+- `reader.py` read-only git commits, diff and commit detection
 - `evaluation.py` exact match, recall, P@k/MRR/nDCG, Wilson CI,
   SHA-256 manifest, leakage checks, selective, ECE, baseline ladder
 - `benchmark.py` C01-C36 fixtures, link P/R/F1, baselines
