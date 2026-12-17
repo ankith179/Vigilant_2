@@ -16,6 +16,9 @@ Current honest result is not 95% yet. See "Measured so far" below.
   model; it scores symbol overlap, clause coverage, phrase overlap,
   exact numbers and rare-word overlap. A real cross-encoder can
   replace it later behind the same function.
+- Retrieval edges are candidate status only, never coverage evidence;
+  promoted links need req-id mention, real calls, transitive
+  req->code->test, or a criterion test calling subject-matching code.
 - Deterministic rules give the final decision (headline plus four
   axes: trace, consistency, test_obligation, contract_authority).
   LLM only helps judge clauses later; it never overrides rules alone.
@@ -34,6 +37,7 @@ Current honest result is not 95% yet. See "Measured so far" below.
 python main.py demo
 python main.py eval                      # tiny synthetic ladder demo
 python main.py eval path/to/cases.jsonl  # baseline ladder on cases
+python main.py bench                     # C01-C36 fixtures
 python -m pytest -q                      # or run test functions directly
 ```
 
@@ -53,21 +57,32 @@ accuracy; they only show the ladder works and where it is weak.
 
 ```text
 rung              R@10   R@50  compl@10  axis-exact  consist  selective  coverage  ECE
-rules-only        0.000  0.000  0.000     0.083       0.417    0.000      0.000     0.539
-bm25              0.237  1.000  0.000     0.275       0.417    0.225      0.592     0.379
-bm25+kg           0.329  1.000  0.183     0.292       0.417    0.239      0.558     0.361
-bm25+kg+rerank    0.908  1.000  0.900     0.250       0.425    0.198      0.842     0.471
-oracle            1.000  1.000  1.000     0.250       0.500    0.250      0.667     0.358
+rules-only        0.000  0.000  0.000     0.250       0.417    1.000      0.083     0.178
+bm25              0.237  1.000  0.000     0.300       0.492    0.172      0.775     0.662
+bm25+kg           0.338  1.000  0.200     0.425       0.600    0.310      0.833     0.568
+bm25+kg+rerank    0.908  1.000  0.900     0.992       0.992    0.990      0.833     0.198
+oracle            1.000  1.000  1.000     1.000       1.000    1.000      0.833     0.206
 ```
 
-Honest reading: rerank lifts complete-evidence Recall@10 to 0.900,
-but strict four-axis exact-match is 0.250 even with oracle retrieval,
-so the decision rules are the bottleneck, not retrieval. Selective
-accuracy is not yet better than strict, so confidence is not yet
-useful for abstention. Gap to 95% is about 70 points on this
-provisional set. Next steps are in the 95% plan: two-reviewer gold
-labels, real repository cases, a clause judge, and calibration fitted
-on labelled dev data.
+Honest reading: axis-exact rose from 0.250 to 0.992 on this
+provisional synthetic set after structural rules landed (candidate-only
+retrieval edges, identity deletion, signed polarity, criterion-test and
+stale-limit checks). This is NOT 95% reached: labels are provisional,
+templates are regular, and the rules were debugged against this same
+set, so the score is inflated. It proves the mechanisms work on
+template cases, nothing about held-out real repositories. Wilson 95%
+for rerank axis-exact is [0.954, 0.999] on n=120 provisional cases.
+Next steps stay: two-reviewer gold labels, real repository cases, a
+clause judge, and calibration fitted on labelled dev data.
+
+C01-C36 benchmark (`python main.py bench`): pass=24 partial=7 fail=5,
+partial not counted as pass. Link precision/recall/F1 = 0.989.
+Baseline decision match: rules-only 0.111, BM25 0.972, hybrid
+(BM25+KG+rerank) 1.000, graph 1.000; dense and multi-agent are
+not-run (not implemented), never scored. Fails are test execution,
+runtime exception, performance regression, agent disagreement and
+git commit detection; partials include stale-edge invalidation,
+syntax/type, dependency, duplicate findings and tool failure.
 
 ## Layout
 
@@ -84,5 +99,7 @@ Short human file names, Python only for code. No notebooks, no .env.
 - `rules.py` deterministic decision rules, confidence, abstain
 - `agents.py` retrieval flow: BM25, KG expansion, rerank, decide
 - `diagnostics.py` static check helpers
-- `evaluation.py` exact match, recall, selective, ECE, baseline ladder
+- `evaluation.py` exact match, recall, P@k/MRR/nDCG, Wilson CI,
+  SHA-256 manifest, leakage checks, selective, ECE, baseline ladder
+- `benchmark.py` C01-C36 fixtures, link P/R/F1, baselines
 - `tests/test_basic.py` tests

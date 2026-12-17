@@ -11,8 +11,9 @@ class Graph:
         self.outgoing = defaultdict(list)
         self.incoming = defaultdict(list)
 
-    def add(self, source, target, kind, confidence=1.0, evidence=""):
-        edge = Edge(source, target, kind, confidence, evidence)
+    def add(self, source, target, kind, confidence=1.0, evidence="",
+            status="promoted"):
+        edge = Edge(source, target, kind, confidence, evidence, status)
         self.edges.append(edge)
         self.outgoing[source].append(edge)
         self.incoming[target].append(edge)
@@ -51,8 +52,11 @@ class Graph:
         for hop in range(1, hops + 1):
             nxt = {}
             for node, score in frontier.items():
-                edges = [(e.target, e.confidence) for e in self.outgoing[node]]
-                edges += [(e.source, e.confidence) for e in self.incoming[node]]
+                # Candidate (retrieval) edges never expand as evidence.
+                edges = [(e.target, e.confidence) for e in self.outgoing[node]
+                         if e.status == "promoted"]
+                edges += [(e.source, e.confidence) for e in self.incoming[node]
+                          if e.status == "promoted"]
                 for other, confidence in edges:
                     value = score * (decay ** hop) * confidence
                     if value > best.get(other, 0.0):

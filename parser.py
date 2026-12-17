@@ -69,7 +69,39 @@ def chunk_python(path, text, revision="working-tree"):
                 visit(child, prefix)
 
     visit(tree, "")
+    imports = [a.name.split(".")[0] for n in tree.body
+               if isinstance(n, (ast.Import, ast.ImportFrom))
+               for a in n.names]
+    for item in items:  # import is not a call; record it separately
+        if imports:
+            item.text += "\nimports " + " ".join(imports)
+    for node in tree.body:  # module alias: check_x = validate_x_rule
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, ast.Name)):
+            for item in items:
+                if item.name == node.value.id:
+                    item.text += (f"\nalias {node.targets[0].id} = "
+                                  f"{node.value.id}")
     return items
+
+
+def parse_file(path, text, revision="working-tree"):
+    """(items, problems): syntax errors are recorded, never raised."""
+    try:
+        return chunk_python(path, text, revision), []
+    except SyntaxError as error:
+        return [], [f"{path}:{error.lineno} syntax error: {error.msg}"]
+
+
+def mentions_req(text, req_id):
+    """Exact req-id mention: REQ-001 matches, REQ-0010 does not.
+
+    Underscore/space variants of the same id count (REQ_001).
+    """
+    variants = {req_id, req_id.replace("-", "_"), req_id.replace("-", " ")}
+    return any(re.search(r"(?<![\w-])" + re.escape(v) + r"(?![\w-])",
+                         text, re.I) for v in variants)
 
 
 def parse_python(path, text, revision="working-tree"):
@@ -81,7 +113,7 @@ def parse_requirements(path, text, revision="working-tree"):
     """Read lines like REQ-001 The system must validate login."""
     items = []
     for number, line in enumerate(text.splitlines(), start=1):
-        match = re.match(r"\s*(REQ[-_ ]?\d+)\s*[:.-]?\s*(.+)", line, re.I)
+        match = re.match(r"\s*(REQ(?:[-_][A-Za-z]+)?[-_ ]?\d+[A-Za-z]?)\s*[:.-]?\s*(.+)", line, re.I)
         if match:
             req_id = match.group(1).upper().replace(" ", "-").replace("_", "-")
             items.append(Artifact(

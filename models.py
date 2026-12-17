@@ -16,9 +16,12 @@ class Artifact:
 class Edge:
     source: str
     target: str
-    kind: str  # implements, tests, calls, imports, affects
+    kind: str  # implements, tests, calls, imports, affects, candidate
     confidence: float = 1.0
     evidence: str = ""
+    # promoted = structural evidence; candidate = retrieval/token
+    # overlap only, never counts as coverage evidence.
+    status: str = "promoted"
 
 
 @dataclass

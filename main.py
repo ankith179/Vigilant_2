@@ -2,7 +2,7 @@ import argparse
 import os
 
 from agents import investigate
-from evaluation import format_ladder, load_cases, run_ladder
+from evaluation import build_manifest, format_ladder, load_cases, run_ladder
 from parser import parse_python, parse_requirements
 
 SAMPLE_REQUIREMENTS = """
@@ -72,20 +72,28 @@ def evaluate(path=None):
     if path and os.path.exists(path):
         cases = load_cases(path)
         print(f"ladder on {path}: {len(cases)} cases")
-        print("WARNING: freeze-120 labels are provisional synthetic, not gold.")
+        print("WARNING: labels are provisional synthetic, not gold; "
+              "rules were debugged on this set, so scores are inflated.")
+        print("cases sha256:", build_manifest(path)["sha256"])
     else:
         cases = DEMO_CASES
         print("ladder on tiny synthetic demo (not a benchmark)")
     print(format_ladder(run_ladder(cases)))
     print("strict axis exact-match is the headline; selective is secondary.")
-    print("target 95% exact-match: not reached, see numbers above.")
+    print("target 95% on frozen held-out gold: not reached / not measured here.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Vigilant")
-    parser.add_argument("command", choices=["demo", "eval"], nargs="?",
+    parser.add_argument("command", choices=["demo", "eval", "bench"], nargs="?",
                         default="demo")
     parser.add_argument("path", nargs="?", default=None,
                         help="cases.jsonl for eval, e.g. freeze-100/cases.jsonl")
     args = parser.parse_args()
-    evaluate(args.path) if args.command == "eval" else demo()
+    if args.command == "bench":
+        from benchmark import format_benchmark, run_benchmark
+        print(format_benchmark(run_benchmark()))
+    elif args.command == "eval":
+        evaluate(args.path)
+    else:
+        demo()
