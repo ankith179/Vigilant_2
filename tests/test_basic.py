@@ -465,3 +465,87 @@ def test_reserve_merge_preserves_head():
     assert ids[6:10] == ["kg-test", "kg-code", "kg-code-2", "t0"]
     assert ids[10:] == [f"t{i}" for i in range(1, 6)]
     assert len(ids) == len(set(ids)) == 15
+
+
+def test_agents_llm_evidence_human():
+    import json
+    from agents import AGENTS, AGENT_NAMES
+    from llm import OllamaClient, validate_verdict
+    assert len(AGENTS) == 11 and len(set(AGENT_NAMES)) == 11
+    reqs = parse_requirements(
+        "r.md", "REQ-001 The system must validate payment\n"
+                "REQ-002 Make it nice\n")
+    items = parse_python(
+        "pay.py",
+        "def handle_payment(x):\n    validate_payment(x)\n    return True\n\n"
+        "def test_handle_payment():\n    assert handle_payment(1)\n")
+    code = [i for i in items if i.kind == "code"]
+    tests = [i for i in items if i.kind == "test"]
+    findings, _ = investigate(reqs, code, tests)
+    first = findings[0]
+    assert first.human_level in ("L0", "L1")
+    assert first.evidence_items[0].path == "r.md"
+    assert first.notification["auto_edit"] is False
+    assert "report" in first.agents_run
+    assert findings[1].human_level == "L4"
+    # Strict JSON judge with fake transport, no network.
+    verdict = {"decision": "supported",
+               "axes": {"trace": "supported", "consistency": "supported",
+                        "test_obligation": "supported",
+                        "contract_authority": "supported"},
+               "confidence": 0.9, "evidence_ids": [code[0].id],
+               "reason": "evidence agrees"}
+    client = OllamaClient(transport=lambda payload: {
+        "response": json.dumps(verdict)})
+    assert client.model == "qwen3:8b"
+    assert OllamaClient.gpu().model == "qwen3:14b"
+    got = client.judge(reqs[0], code + tests)
+    assert got["decision"] == "supported" and got["provenance"] == "llm"
+    bad = OllamaClient(transport=lambda payload: {"response": "not json"})
+    assert bad.judge(reqs[0], code)["decision"] == "unresolved"
+    assert validate_verdict(verdict, {"other"}) is None
+    # LLM only on unresolved, high confidence cited verdict adopted.
+    findings, _ = investigate(reqs[1:], code, tests,
+                              llm_client=client, use_llm=True)
+    assert findings[0].llm["decision"] == "supported"
+
+
+def test_web_page_upload_review():
+    import base64
+    import io
+    import json
+    import zipfile
+    from app import analyze, application, page, review
+    text = page()
+    assert "Upload project zip" in text and "qwen3:14b" in text
+    assert "L2" in text and "L3" in text and "L4" in text
+    result = analyze({
+        "requirement": "REQ-001 The system must validate payment",
+        "code": "def handle_payment(x):\n    validate_payment(x)\n"
+                "    return True",
+        "test": "def test_handle_payment():\n    assert handle_payment(1)",
+        "model": "qwen3:14b"})
+    assert result["findings"][0]["decision"] == "supported"
+    assert result["findings"][0]["evidence"]
+    assert len(result["agents"]) == 11
+    assert analyze({"model": "other"})["error"]
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("requirements.md",
+                         "REQ-001 The system must validate payment")
+        archive.writestr("pay.py",
+                         "def handle_payment(x):\n"
+                         "    validate_payment(x)\n    return True\n"
+                         "def test_handle_payment():\n"
+                         "    assert handle_payment(1)\n")
+        archive.writestr(".env", "SECRET=never-read")
+    zipped = analyze({"zip_base64": base64.b64encode(
+        buffer.getvalue()).decode(), "model": "qwen3:8b"})
+    assert zipped["files_read"] == 2
+    assert review({"id": "REQ-001", "action": "approved"})["action"] \
+        == "approved"
+    status = []
+    body = b"".join(application(
+        {"PATH_INFO": "/", "REQUEST_METHOD": "GET"},
+        lambda code, headers: status.append(code)))
+    assert status == ["200 OK"] and b"Vigilant" in body
