@@ -28,3 +28,8 @@ class Finding:
     reason: str
     evidence: list[str] = field(default_factory=list)
     confidence: float = 0.0
+    # Four decision axes; decision above is the headline (consistency-led).
+    axes: dict = field(default_factory=dict)
+    # True when confidence is below the abstain threshold. The strict
+    # decision is unchanged; abstention only feeds selective accuracy.
+    abstained: bool = False

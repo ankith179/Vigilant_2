@@ -1,7 +1,8 @@
 import argparse
+import os
 
 from agents import investigate
-from evaluation import exact_match
+from evaluation import format_ladder, load_cases, run_ladder
 from parser import parse_python, parse_requirements
 
 SAMPLE_REQUIREMENTS = """
@@ -12,6 +13,7 @@ REQ-003 Make it fast and nice
 
 SAMPLE_CODE = '''
 def handle_payment(request):
+    """Validate a payment and record the audit trail."""
     validate_payment(request)
     record_audit(request)
     return True
@@ -19,6 +21,35 @@ def handle_payment(request):
 def test_handle_payment():
     assert handle_payment("ok") is True
 '''
+
+# Tiny synthetic ladder demo, used only when no cases file is given.
+# These labels are hand-written for the demo, not a benchmark.
+DEMO_CASES = [
+    {"id": "demo-1",
+     "input_artifacts": {
+         "requirement": "REQ-1 The system must validate payment and record audit",
+         "code": "def handle_payment(x):\n    validate_payment(x)\n"
+                 "    record_audit(x)\n    return True",
+         "test": "def test_handle_payment():\n    assert handle_payment(1)"},
+     "provisional_decision": {"trace": "supported", "consistency": "supported",
+                              "test_obligation": "supported",
+                              "contract_authority": "supported"}},
+    {"id": "demo-2",
+     "input_artifacts": {
+         "requirement": "REQ-2 The system must validate login request",
+         "code": "def handle_login(x):\n    validate_login(x)\n    return True",
+         "test": ""},
+     "provisional_decision": {"trace": "supported", "consistency": "supported",
+                              "test_obligation": "contradicted",
+                              "contract_authority": "supported"}},
+    {"id": "demo-3",
+     "input_artifacts": {"requirement": "Make it fast and nice",
+                         "code": "", "test": ""},
+     "provisional_decision": {"trace": "unresolved",
+                              "consistency": "unresolved",
+                              "test_obligation": "unresolved",
+                              "contract_authority": "unresolved"}},
+]
 
 
 def demo():
@@ -28,22 +59,33 @@ def demo():
     test_items = [item for item in items if item.kind == "test"]
     findings, graph = investigate(requirements, code_items, test_items)
     for finding in findings:
-        print(finding.requirement_id, finding.decision, "-", finding.reason)
+        print(finding.requirement_id, finding.decision,
+              f"confidence={finding.confidence} abstained={finding.abstained}",
+              "-", finding.reason)
         for line in finding.evidence:
             print("  evidence:", line)
     print("graph edges:", len(graph.edges))
     return findings
 
 
-def evaluate():
-    findings = demo()
-    expected = ["supported", "contradicted", "unresolved"]
-    predicted = [finding.decision for finding in findings]
-    print(f"exact-match demo {exact_match(predicted, expected):.3f} (demo only, not gold)")
+def evaluate(path=None):
+    if path and os.path.exists(path):
+        cases = load_cases(path)
+        print(f"ladder on {path}: {len(cases)} cases")
+        print("WARNING: freeze-120 labels are provisional synthetic, not gold.")
+    else:
+        cases = DEMO_CASES
+        print("ladder on tiny synthetic demo (not a benchmark)")
+    print(format_ladder(run_ladder(cases)))
+    print("strict axis exact-match is the headline; selective is secondary.")
+    print("target 95% exact-match: not reached, see numbers above.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Vigilant")
-    parser.add_argument("command", choices=["demo", "eval"], nargs="?", default="demo")
+    parser.add_argument("command", choices=["demo", "eval"], nargs="?",
+                        default="demo")
+    parser.add_argument("path", nargs="?", default=None,
+                        help="cases.jsonl for eval, e.g. freeze-100/cases.jsonl")
     args = parser.parse_args()
-    evaluate() if args.command == "eval" else demo()
+    evaluate(args.path) if args.command == "eval" else demo()
