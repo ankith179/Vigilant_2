@@ -416,3 +416,52 @@ def test_plain_assertion_stub_and_contract():
         "trace": "contradicted", "consistency": "contradicted",
         "test_obligation": "contradicted",
         "contract_authority": "supported"}, finding
+
+
+def test_hybrid_retrieval_and_balance():
+    from retrieval import balance_kinds, rerank, rrf, words
+    assert words("prints formatting calendars") == [
+        "print", "format", "calendar"]
+    search = Search([("a.py:prmonth", "symbol prmonth print month"),
+                     ("b.py:other", "symbol other unrelated words here")])
+    assert search.hybrid("must print a month calendar")[0][0] \
+        == "a.py:prmonth"
+    assert search.dense("print month")[0][0] == "a.py:prmonth"
+    fused = rrf([[("a", 1.0), ("b", 0.5)], [("b", 1.0), ("a", 0.5)]])
+    assert {doc for doc, _ in fused} == {"a", "b"}
+    ranked = [(f"c{i}", 10 - i) for i in range(5)] \
+        + [(f"t{i}", 5 - i) for i in range(5)]
+    kinds = {**{f"c{i}": "code" for i in range(5)},
+             **{f"t{i}": "test" for i in range(5)}}
+    balanced = balance_kinds(ranked, kinds)
+    assert [doc for doc, _ in balanced[:4]] == ["c0", "t0", "c1", "t1"]
+    # Acronym + compound substring: pdf, month inside prmonth.
+    docs = {"x.py:pdf": "symbol pdf return value",
+            "x.py:prmonth": "symbol prmonth return value",
+            "x.py:zzz": "symbol zzz return value"}
+    top = rerank("probability density function",
+                 [(doc, 1.0) for doc in docs], docs)
+    assert top[0][0] == "x.py:pdf"
+    top = rerank("print a month calendar",
+                 [(doc, 1.0) for doc in docs], docs)
+    assert top[0][0] == "x.py:prmonth"
+
+
+def test_reserve_merge_preserves_head():
+    from agents import reserve_merge
+    base = [(f"c{i}", 10.0 - i) for i in range(6)] \
+        + [(f"t{i}", 4.0 - i) for i in range(6)]
+    kinds = {**{f"c{i}": "code" for i in range(6)},
+             **{f"t{i}": "test" for i in range(6)},
+             "kg-code": "code", "kg-test": "test", "kg-code-2": "code"}
+    counterparts = [("kg-code", 0.9), ("kg-code-2", 0.8),
+                    ("kg-test", 0.7), ("c0", 0.6)]
+    merged = reserve_merge(base, counterparts, kinds,
+                           preserve=6, reserve=4)
+    ids = [doc for doc, _ in merged]
+    # Head verbatim, counterparts kind-balanced in reserved slots,
+    # tail keeps original order, nothing duplicated or lost.
+    assert ids[:6] == [f"c{i}" for i in range(6)]
+    assert ids[6:10] == ["kg-test", "kg-code", "kg-code-2", "t0"]
+    assert ids[10:] == [f"t{i}" for i in range(1, 6)]
+    assert len(ids) == len(set(ids)) == 15
