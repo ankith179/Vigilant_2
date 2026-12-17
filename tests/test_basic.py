@@ -36,9 +36,11 @@ def test_missing_test_is_contradicted():
 
 def test_graph_impact_and_path():
     graph = Graph()
-    graph.add("REQ-1", "code:a", "implements")
-    graph.add("code:a", "test:a", "tests")
-    assert graph.path("REQ-1", "test:a") == ["REQ-1", "code:a", "test:a"]
+    graph.add("REQ-1", "code:a", "implements")  # stored canonical
+    graph.add("test:a", "code:a", "tests")
+    assert graph.edges[0].kind == "IMPLEMENTS"
+    assert graph.edges[0].source == "code:a"
+    assert graph.path("test:a", "REQ-1") == ["test:a", "code:a", "REQ-1"]
     assert "test:a" in graph.neighbours("REQ-1", hops=2)
 
 
@@ -223,7 +225,7 @@ def test_stale_test_renamed_and_candidate_edges():
     assert finding.axes["trace"] == "contradicted"  # renamed identity
     edges = structural_links(req, code, tests, ranked=[(code[0].id, 5.0)])
     candidate = [e for e in edges if e[5] == "candidate"]
-    assert candidate and candidate[0][2] == "candidate"
+    assert candidate and candidate[0][2] == "CANDIDATE"
     graph = Graph()
     graph.add("REQ-1", code[0].id, "candidate", 0.4, "retrieval", "candidate")
     assert graph.expand([("REQ-1", 1.0)]) == [("REQ-1", 1.0)]
@@ -253,9 +255,105 @@ def test_benchmark_36():
     assert [c["id"] for c in report["cases"]] == \
         [f"C{i:02d}" for i in range(1, 37)]
     counts = report["counts"]
+    assert counts == {"pass": 36, "partial": 0, "fail": 0}
     assert counts["pass"] + counts["partial"] + counts["fail"] == 36
-    assert counts["partial"] > 0 and counts["fail"] > 0  # honest gaps
     assert 0.0 <= report["links"]["f1"] <= 1.0
     assert report["dense"] == "not-run"
     assert report["multi_agent"] == "not-run"
     assert set(report["baselines"]) == {"rules-only", "bm25", "hybrid", "graph"}
+
+
+def test_typed_kg_provenance_and_stale():
+    graph = Graph()
+    graph.add_node("REQ-1", "Requirement")
+    graph.add_node("clause:REQ-1:1", "Clause")
+    graph.add("clause:REQ-1:1", "REQ-1", "DERIVED_FROM")
+    graph.add("code:a", "REQ-1", "IMPLEMENTS", provenance="deterministic")
+    graph.add("code:b", "REQ-1", "IMPLEMENTS", provenance="llm",
+              status="candidate")
+    assert graph.nodes["clause:REQ-1:1"].type == "Clause"
+    assert graph.structural_findings()[0]["kind"] == "test_gap"
+    graph.add("test:a", "code:a", "VERIFIES")
+    graph.add("test:a", "code:a", "COVERS")
+    assert graph.structural_findings() == []
+    stale = graph.mark_changed(["code:a"], "commit-2")
+    assert stale >= 2
+    assert graph.nodes["commit-2"].type == "Commit"
+    assert any(e.kind == "MODIFIED_IN" for e in graph.edges)
+    assert any(f["kind"] == "stale_drift"
+               for f in graph.structural_findings())
+    assert "code:a" not in graph.neighbours("REQ-1", hops=1)
+    try:
+        graph.add("x", "y", "NOPE"); assert False
+    except ValueError:
+        pass
+    try:
+        graph.add("x", "y", "CALLS", provenance="magic"); assert False
+    except ValueError:
+        pass
+
+
+def test_kg_ablation_benchmark():
+    from benchmark import run_ablation
+    ablation = run_ablation()
+    on, off = ablation["on"], ablation["off"]
+    assert on["counts"]["pass"] > off["counts"]["pass"]
+    assert on["links"]["f1"] > off["links"]["f1"]
+    assert on["links"]["tp"] == 93 and off["links"]["tp"] == 2
+
+
+def test_runner_and_recovery():
+    from diagnostics import run_code, run_tests, run_with_fallback
+    result = run_tests("def test_bad():\n    assert 1 == 2\n")
+    assert result["status"] == "fail"
+    assert result["tests"] == [{"name": "test_bad", "status": "fail"}]
+    boom = run_code("raise ValueError('x')")
+    assert boom["status"] == "fail" and "ValueError" in boom["output"]
+    net = run_code("import socket\nsocket.socket()")
+    assert net["status"] == "fail" and "network disabled" in net["output"]
+    slow = run_code("import time\ntime.sleep(2)", timeout=1)
+    assert slow["status"] == "timeout"
+    recovered = run_with_fallback(
+        lambda: (_ for _ in ()).throw(RuntimeError("tool down")),
+        lambda: "fallback")
+    assert recovered["status"] == "recovered"
+    assert recovered["value"] == "fallback"
+
+
+def test_reconcile_and_dedupe():
+    from agents import dedupe_findings, reconcile
+    from models import Finding
+    findings = [Finding("REQ-1", "supported", "agree", ["a.py:1"], 0.9),
+                Finding("REQ-1", "contradicted", "stale", ["t.py:1"], 0.4),
+                Finding("REQ-1", "contradicted", "claim", [], 0.99)]
+    result = reconcile(findings)
+    assert result["decision"] == "supported" and result["rejected"] == 1
+    tied = reconcile(findings[:1] + [Finding(
+        "REQ-1", "contradicted", "stale", ["t.py:1"], 0.85)])
+    assert tied["decision"] == "unresolved" and tied["conflict"]
+    assert len(dedupe_findings(findings[:1] * 3)) == 1
+
+
+def test_git_reader(tmp_path=None):
+    import os
+    import subprocess
+    import tempfile
+    from reader import changed_files, commits, detect_commit, head
+    with tempfile.TemporaryDirectory() as folder:
+        def git(*args):
+            subprocess.run(["git", "-C", folder, *args], check=True,
+                           capture_output=True, text=True)
+        git("init", "-q")
+        git("config", "user.email", "vigilant@example.invalid")
+        git("config", "user.name", "Vigilant Test")
+        path = os.path.join(folder, "case.py")
+        open(path, "w").write("x = 1\n")
+        git("add", "case.py"); git("commit", "-qm", "first")
+        known = head(folder)
+        assert detect_commit(folder, known)["changed"] is False
+        open(path, "w").write("x = 2\n")
+        git("add", "case.py"); git("commit", "-qm", "second")
+        found = detect_commit(folder, known)
+        assert found["changed"] and found["files"][0]["path"] == "case.py"
+        assert changed_files(folder, known)[0]["status"] == "M"
+        assert commits(folder)[0]["subject"] == "second"
