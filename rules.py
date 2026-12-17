@@ -8,6 +8,7 @@ threshold and polarity match the requirement) plus agreeing tests.
 Identity matters: a criterion test calling a symbol that no longer
 exists is deletion/stale-link evidence, not coverage by a survivor.
 """
+import ast
 import math
 import re
 
@@ -142,6 +143,125 @@ def _is_real_code(item):
     return bool(re.search(r"\bdef\s+\w+", item.text)) or "alias " in item.text
 
 
+_ASSERT_SKIP = {"assert", "assertEqual", "assertNotEqual", "assertTrue",
+                "assertFalse", "assertIs", "assertIsNot", "assertIsNone",
+                "assertIsNotNone", "assertIn", "assertNotIn", "assertRaises",
+                "raises", "expect", "self", "True", "False", "None",
+                "is", "not", "in", "and", "or"}
+
+
+def asserted_symbols(item):
+    """Symbols a test actually asserts on, call or plain reference.
+
+    "assert name is not None", "assert name(x) == y" and
+    "self.assertEqual(name(x), y)" all count: the assertion names the
+    symbol under test. Import-only and "assert True" smoke tests name
+    nothing and do not count.
+    """
+    found = []
+    for line in item.text.splitlines():
+        if not re.search(r"\bassert\w*\b|\braises\b|\bexpect\s*\(", line):
+            continue
+        for name in re.findall(r"\b([A-Za-z_]\w*)\b", line):
+            if name not in _ASSERT_SKIP and name != item.name \
+                    and name not in found:
+                found.append(name)
+    return found
+
+
+def criterion_symbols(item):
+    """Symbols a test genuinely checks.
+
+    Calling the symbol in an assertion always counts. A plain
+    reference ("assert name is not None") counts when the test is
+    named for that symbol (test_name), i.e. an existence check on
+    the unit under test. The same line in a generic import/smoke
+    test (test_imports) only proves the import worked.
+    """
+    found = []
+    for line in item.text.splitlines():
+        if not re.search(r"\bassert\w*\b|\braises\b|\bexpect\s*\(", line):
+            continue
+        for name in re.findall(r"\b([A-Za-z_]\w*)\b", line):
+            if name in _ASSERT_SKIP or name == item.name:
+                continue
+            if f"{name}(" in line or name in item.name:
+                if name not in found:
+                    found.append(name)
+    return found
+
+
+def is_stub(item):
+    """True when the function body does no work.
+
+    Empty/pass/ellipsis bodies, "return None" (or bare return) and
+    "raise NotImplementedError" are stubs: the symbol exists but the
+    behaviour the requirement demands is not implemented.
+    """
+    source = "\n".join(
+        line for line in item.text.splitlines()
+        if not re.match(r"(symbol|docstring|calls|imports|alias) ", line))
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body = [n for n in node.body
+                if not (isinstance(n, ast.Expr)
+                        and isinstance(n.value, ast.Constant)
+                        and isinstance(n.value.value, str))]
+        if not body:
+            return True
+
+        def empty(stmt):
+            if isinstance(stmt, ast.Pass):
+                return True
+            if isinstance(stmt, ast.Expr) and isinstance(
+                    stmt.value, ast.Constant) \
+                    and stmt.value.value is Ellipsis:
+                return True
+            if isinstance(stmt, ast.Return):
+                return stmt.value is None or (
+                    isinstance(stmt.value, ast.Constant)
+                    and stmt.value.value is None)
+            if isinstance(stmt, ast.Raise):
+                exc = stmt.exc
+                if isinstance(exc, ast.Call):
+                    exc = exc.func
+                return isinstance(exc, ast.Name) \
+                    and exc.id == "NotImplementedError"
+            return False
+
+        return all(empty(stmt) for stmt in body)
+    return False
+
+
+def _stem(path):
+    return re.sub(r"\.py$", "", (path or "").replace("\\", "/")
+                  .rsplit("/", 1)[-1])
+
+
+def same_module(first, second):
+    """Same symbol identity needs the same module, not just the name.
+
+    A same-named function in another file/case is a different symbol:
+    it neither covers a deletion nor satisfies a test obligation.
+    Test files pair with their module (test_x.py with x.py), and a
+    test importing the module counts too.
+    """
+    a, b = _stem(first.path), _stem(second.path)
+    if not a or not b:
+        return True
+    if a == b or a == f"test_{b}" or b == f"test_{a}":
+        return True
+    return bool(re.search(rf"^imports .*\b{re.escape(b)}\b",
+                          first.text, flags=re.M)
+                or re.search(rf"^imports .*\b{re.escape(a)}\b",
+                             second.text, flags=re.M))
+
+
 def calibrate(raw):
     """Squash a raw evidence score into a confidence in (0, 1).
 
@@ -194,13 +314,15 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
     known_names = {i.name for i in known_code}
     limit, sign_above = _req_rule(requirement.text)
     req_words = _content(requirement.text)
-    # Criterion tests assert an outcome; smoke/import-only tests do not.
+    # Criterion tests assert on a symbol, by call or plain reference
+    # ("assert name is not None"); smoke/import-only tests do not.
     criterion = [(t, a) for t in test_items for a in _test_asserts(t)]
-    # Picks arrive in ranked order. Distractor criterion tests for other
-    # rules must not pollute identity checks: trust the top criterion
-    # test for deletion/scoring; own-asserts below still scan all tests
+    asserted = [(t, s) for t in test_items for s in criterion_symbols(t)]
+    # Picks arrive in ranked order. Distractor tests for other rules
+    # must not pollute identity checks: trust the top asserting test
+    # for deletion/scoring; own-asserts below still scan all tests
     # for the chosen primary code.
-    called = {criterion[0][1][0]} if criterion else set()
+    called = {asserted[0][1]} if asserted else set()
     real_code = [i for i in code_items if _is_real_code(i)]
     alias_target = {}
     for item in known_code:
@@ -220,8 +342,20 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         return score
 
     primary = max(real_code, key=code_score) if real_code else None
+    top_test = asserted[0][0] if asserted else None
+
+    def identity_exists(symbol):
+        # Same name alone is not identity: the known symbol must be
+        # in the test's module or actually speak to the requirement
+        # subject (a same-named stub elsewhere is a distractor).
+        subject = req_words - set(words(symbol))
+        return any(i.name == symbol and (
+            top_test is None or same_module(top_test, i)
+            or subject & _content(i.text)) for i in known_code)
+
     deleted = sorted(s for s in called
-                     if s not in known_names and s not in alias_target)
+                     if s not in alias_target
+                     and not identity_exists(s))
     if deleted:
         symbol = deleted[0]
         evidence.append(f"criterion test calls missing symbol {symbol}")
@@ -233,25 +367,44 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
             return finding("unresolved",
                            f"trace link points to renamed symbol {symbol}",
                            1.9, axes("contradicted", "unresolved",
-                                     "supported", "unresolved"))
+                                     "supported", "supported"))
         # A surviving/distractor implementation under an unrelated name
-        # is not coverage for the deleted identity.
+        # is not coverage for the deleted identity. The requirement
+        # stays the authoritative contract; the test obligation is
+        # unmet because there is no code left to verify against.
         return finding("contradicted",
                        f"implementing symbol {symbol} is missing/deleted",
                        2.2, axes("contradicted", "contradicted",
-                                 "supported", "contradicted"))
+                                 "contradicted", "supported"))
 
     if primary is None:
-        if called & known_names:  # exists in corpus, retrieval missed it
+        if any(i.name in called and top_test is not None
+               and same_module(top_test, i) for i in known_code):
+            # exists in corpus, retrieval missed it
             return finding("unresolved", "linked code not in retrieved evidence",
                            -0.2, axes(*["unresolved"] * 4))
+        # Missing code breaks trace/consistency/test obligation, not
+        # the contract: a clear requirement remains authoritative.
         return finding("contradicted", "no linked code found", 1.6,
                        axes("contradicted", "contradicted",
-                            "supported" if criterion else "contradicted",
-                            "contradicted"))
+                            "contradicted", "supported"))
+
+    if is_stub(primary) and (
+            primary.name in {s for _, s in asserted}
+            or requirement.id in primary.text
+            or req_words & _content(primary.text)):
+        # Symbol exists and is traced, but an empty/return-None/
+        # NotImplemented body does not implement the requirement.
+        tested = primary.name in {s for _, s in asserted}
+        return finding("contradicted",
+                       "linked code is a stub (empty, return None or "
+                       "NotImplemented), behaviour not implemented",
+                       2.1, axes("supported", "contradicted",
+                                 "supported" if tested else "contradicted",
+                                 "supported"))
 
     coverage = len(req_words & _content(primary.text)) / max(len(req_words), 1)
-    linked = (primary.name in called
+    linked = (primary.name in {s for _, s in asserted}
               or any(alias_target.get(s) == primary.name for s in called)
               or (limit is not None and _code_rule(primary)[0] == limit
                   and coverage >= 0.1))
@@ -284,20 +437,21 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                               if t == primary.name}
     own_asserts = [a for _, a in criterion if a[0] in names]
 
-    def criterion_call(item):  # assert actually invoking the code
-        return any("assert" in line and any(f"{n}(" in line for n in names)
-                   and "is not None" not in line
-                   for line in item.text.splitlines())
+    def criterion_call(item):  # assert naming the code, call or plain
+        return bool(names & set(criterion_symbols(item)))
 
     own_criterion = bool(own_asserts) or any(map(criterion_call, test_items))
-    known_criterion = any(criterion_call(t) or
-                          any(a[0] in names for a in _test_asserts(t))
-                          for t in known_tests)
+    known_criterion = any(
+        same_module(t, primary) and (criterion_call(t) or
+                                     any(a[0] in names
+                                         for a in _test_asserts(t)))
+        for t in known_tests)
     if code_clash:
+        # Code breaks the contract; the requirement stays authoritative.
         return finding("contradicted",
                        "code threshold/polarity differs from requirement",
                        2.0, axes("supported", "contradicted",
-                                 "contradicted", "contradicted"))
+                                 "contradicted", "supported"))
     if own_asserts and limit is not None and sign_above is not None:
         stale = any((sign_above if value > limit else -sign_above) != sign
                     for _, value, sign in own_asserts if sign is not None)

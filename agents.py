@@ -3,7 +3,7 @@ import re
 
 from parser import called_names, mentions_req, split_clauses
 from retrieval import Search, rerank
-from rules import decide
+from rules import criterion_symbols, decide
 
 
 def call_graph(code_items, test_items):
@@ -21,12 +21,17 @@ def call_graph(code_items, test_items):
         for alias in re.findall(r"alias (\w+) = \w+", item.text):
             by_name.setdefault(alias, []).append(item)  # alias resolves
     for item in code_items + test_items:
-        for name in called_names(item.text):
+        # A test asserting on a symbol (call or plain reference, e.g.
+        # "assert name is not None") verifies it, same as calling it.
+        names = called_names(item.text)
+        if item.kind == "test":
+            names += [n for n in criterion_symbols(item) if n not in names]
+        for name in names:
             for target in by_name.get(name, []):
                 if target.id != item.id:
                     if item.kind == "test":
                         graph.add(item.id, target.id, "VERIFIES", 1.0,
-                                  f"{item.name} calls {name}")
+                                  f"{item.name} asserts {name}")
                         graph.add(item.id, target.id, "COVERS", 1.0,
                                   f"{item.name} covers {name}")
                     else:
@@ -168,14 +173,12 @@ def expand_picks(code, tests, graph, code_items, test_items, cap=6,
                  ranked=None, floor=0.3):
     """Add promoted KG neighbours of picks (test<->code counterparts).
 
-    With ranked given, a neighbour must also clear floor * best score,
-    so KG expansion cannot drag in a test retrieval already rejected.
+    Promoted edges are structural evidence (a test asserting on the
+    picked code), so neighbours are admitted even when retrieval
+    scored the small test chunk below the floor. That is the KG's
+    job: complete the evidence retrieval alone missed.
     """
     allowed = None
-    if ranked:
-        best = max(score for _, score in ranked) or 1.0
-        allowed = {doc_id for doc_id, score in ranked
-                   if score >= floor * best}
     by_id = {i.id: i for i in code_items + test_items}
     have = {i.id for i in code + tests}
     for item in list(code[:2] + tests[:2]):  # top picks only
