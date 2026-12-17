@@ -123,3 +123,139 @@ def test_number_clash_and_ladder():
     summary = run_ladder(DEMO_CASES)
     assert summary["oracle"]["recall_at_10"] == 1.0
     assert summary["bm25+kg+rerank"]["axis_exact_match"] >= summary["rules-only"]["axis_exact_match"]
+
+
+def test_manifest_wilson_and_metrics(tmp_path=None):
+    import json, os, tempfile
+    from evaluation import (build_manifest, check_cases, ndcg_at_k, prf,
+                            verify_manifest, wilson_interval)
+    # Hand-computed Wilson 95% intervals.
+    low, high = wilson_interval(3, 5)
+    assert abs(low - 0.231) < 0.002 and abs(high - 0.882) < 0.002
+    low, high = wilson_interval(285, 300)
+    assert abs(low - 0.919) < 0.002 and abs(high - 0.970) < 0.002
+    assert ndcg_at_k(["a", "a", "b"], ["a", "b"], k=10) <= 1.0
+    try:
+        recall_at_k(["a"], ["a"], k=-1); assert False
+    except ValueError:
+        pass
+    assert prf(["supported"], ["supported"])["f1"] == 1.0
+    case = {"id": "c1", "split": "dev",
+            "input_artifacts": {"requirement": "REQ-1 must reject x"},
+            "provisional_decision": {"trace": "supported",
+                "consistency": "supported", "test_obligation": "supported",
+                "contract_authority": "supported"}}
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "cases.jsonl")
+        open(path, "w").write(json.dumps(case) + "\n")
+        manifest = build_manifest(path)
+        assert verify_manifest(path, manifest)
+        open(path, "a").write(" ")  # tamper one byte
+        assert not verify_manifest(path, manifest)
+    leaked = [case, dict(case, id="c2", split="test")]
+    assert any("leaks" in issue for issue in check_cases(leaked))
+
+
+def test_signed_polarity_and_req_id():
+    from parser import mentions_req, parse_file
+    from rules import contradicts
+    assert not contradicts("must not include the fee",
+                           "must exclude the fee")
+    assert contradicts("must include the fee", "must exclude the fee")
+    assert contradicts("shall refuse the invoice above 9 days",
+                       "must always accept the invoice regardless")
+    assert mentions_req("see REQ-001 done", "REQ-001")
+    assert not mentions_req("see REQ-0010 done", "REQ-001")
+    items, problems = parse_file("x.py", "def broken(:\n")
+    assert items == [] and problems  # recorded, not a crash
+
+
+def test_identity_deletion_and_import_only():
+    from rules import decide
+    req = Artifact("REQ-1", "requirement", "REQ-1",
+                   "The system must reject invoice when amount exceeds 9 days")
+    code = parse_python("pay.py",
+        "def format_label(x):\n    return 'invoice label'\n")
+    tests = parse_python("pay.py",
+        "def test_limit():\n"
+        "    assert check_invoice(10).status == 'rejected'\n"
+        "    assert check_invoice(9).status == 'accepted'\n")
+    finding = decide(req, code, tests)  # survivor does not mask deletion
+    assert finding.axes["trace"] == "contradicted"
+    assert finding.axes["test_obligation"] == "supported"
+    code = parse_python("pay.py",
+        "def check_invoice(value):\n"
+        "    if value > 9: return reject('invoice')\n"
+        "    return accept('invoice')\n")
+    tests = parse_python("pay.py",
+        "import check_invoice\n"
+        "def test_imports(): assert check_invoice is not None\n")
+    finding = decide(req, code, tests)  # import-only is not a criterion test
+    assert finding.axes["test_obligation"] == "contradicted"
+    assert finding.axes["consistency"] == "supported"
+
+
+def test_stale_test_renamed_and_candidate_edges():
+    from agents import structural_links
+    from rules import decide
+    req = Artifact("REQ-1", "requirement", "REQ-1",
+                   "The system must reject invoice when amount exceeds 9 days")
+    code = parse_python("pay.py",
+        "def check_invoice(value):\n"
+        "    if value > 9: return reject('invoice')\n"
+        "    return accept('invoice')\n")
+    tests = parse_python("pay.py",
+        "def test_limit():\n"
+        "    assert check_invoice(13).status == 'rejected'\n"
+        "    assert check_invoice(12).status == 'accepted'\n")
+    finding = decide(req, code, tests)
+    assert finding.axes["consistency"] == "unresolved"  # stale test limit
+    assert finding.axes["test_obligation"] == "unresolved"
+    renamed = parse_python("pay.py",
+        "def screen_invoice_1_entry(value):\n"
+        "    if value > 9: return reject('invoice')\n"
+        "    return accept('invoice')\n")
+    tests = parse_python("pay.py",
+        "def test_limit():\n"
+        "    assert check_invoice_1(10).status == 'rejected'\n"
+        "    assert check_invoice_1(9).status == 'accepted'\n")
+    finding = decide(req, renamed, tests)
+    assert finding.axes["trace"] == "contradicted"  # renamed identity
+    edges = structural_links(req, code, tests, ranked=[(code[0].id, 5.0)])
+    candidate = [e for e in edges if e[5] == "candidate"]
+    assert candidate and candidate[0][2] == "candidate"
+    graph = Graph()
+    graph.add("REQ-1", code[0].id, "candidate", 0.4, "retrieval", "candidate")
+    assert graph.expand([("REQ-1", 1.0)]) == [("REQ-1", 1.0)]
+
+
+def test_alias_refactor_still_supported():
+    from rules import decide
+    req = Artifact("REQ-1", "requirement", "REQ-1",
+                   "The system must reject invoice when amount exceeds 9 days")
+    items = parse_python("pay.py",
+        "def validate_invoice_rule(value):\n"
+        "    if value > 9: return reject('invoice')\n"
+        "    return accept('invoice')\n"
+        "check_invoice = validate_invoice_rule\n"
+        "def test_limit():\n"
+        "    assert check_invoice(10).status == 'rejected'\n"
+        "    assert check_invoice(9).status == 'accepted'\n")
+    code = [i for i in items if i.kind == "code"]
+    tests = [i for i in items if i.kind == "test"]
+    assert decide(req, code, tests).decision == "supported"
+
+
+def test_benchmark_36():
+    from benchmark import run_benchmark
+    report = run_benchmark()
+    assert len(report["cases"]) == 36
+    assert [c["id"] for c in report["cases"]] == \
+        [f"C{i:02d}" for i in range(1, 37)]
+    counts = report["counts"]
+    assert counts["pass"] + counts["partial"] + counts["fail"] == 36
+    assert counts["partial"] > 0 and counts["fail"] > 0  # honest gaps
+    assert 0.0 <= report["links"]["f1"] <= 1.0
+    assert report["dense"] == "not-run"
+    assert report["multi_agent"] == "not-run"
+    assert set(report["baselines"]) == {"rules-only", "bm25", "hybrid", "graph"}
