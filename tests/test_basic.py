@@ -184,7 +184,9 @@ def test_identity_deletion_and_import_only():
         "    assert check_invoice(9).status == 'accepted'\n")
     finding = decide(req, code, tests)  # survivor does not mask deletion
     assert finding.axes["trace"] == "contradicted"
-    assert finding.axes["test_obligation"] == "supported"
+    # No code left to verify: obligation unmet, contract authoritative.
+    assert finding.axes["test_obligation"] == "contradicted"
+    assert finding.axes["contract_authority"] == "supported"
     code = parse_python("pay.py",
         "def check_invoice(value):\n"
         "    if value > 9: return reject('invoice')\n"
@@ -357,3 +359,60 @@ def test_git_reader(tmp_path=None):
         assert found["changed"] and found["files"][0]["path"] == "case.py"
         assert changed_files(folder, known)[0]["status"] == "M"
         assert commits(folder)[0]["subject"] == "second"
+
+
+def test_heldout_cases_split_by_project():
+    from heldout import DEV_PROJECTS, TEST_PROJECTS, build_cases
+    cases = build_cases()
+    assert len(cases) == 60
+    assert not set(DEV_PROJECTS) & set(TEST_PROJECTS)
+    for case in cases:
+        assert case["project"] in (
+            DEV_PROJECTS if case["split"] == "dev" else TEST_PROJECTS)
+        assert case["reviewer1"] is None and case["adjudicated"] is None
+    assert build_cases() == cases  # deterministic, frozen by hash
+
+
+def test_plain_assertion_stub_and_contract():
+    from models import Artifact
+    from parser import chunk_python
+    from rules import asserted_symbols, decide, is_stub
+
+    def items(kind, text):
+        parsed = chunk_python("case.py", text)
+        for item in parsed:
+            item.kind = kind
+        return parsed
+
+    req = Artifact(id="REQ-9", kind="requirement", name="REQ-9",
+                   text="The system must compute the invoice total",
+                   path="req.md", line=1)
+    code = items("code", "def invoice_total(items):\n"
+                         "    return sum(items)\n")
+    plain = items("test", "def test_invoice_total():\n"
+                          "    assert invoice_total is not None\n")
+    assert asserted_symbols(plain[0]) == ["invoice_total"]
+    smoke = items("test", "def test_smoke():\n    assert True\n")
+    assert asserted_symbols(smoke[0]) == []
+    finding = decide(req, code, plain, known_code=code, known_tests=plain)
+    assert finding.decision == "supported", finding
+    assert set(finding.axes.values()) == {"supported"}
+
+    for body in ("return None", "pass", "...",
+                 "raise NotImplementedError"):
+        stub = items("code", f"def invoice_total(items):\n    {body}\n")
+        assert is_stub(stub[0]), body
+        finding = decide(req, stub, plain,
+                         known_code=stub, known_tests=plain)
+        assert finding.axes == {
+            "trace": "supported", "consistency": "contradicted",
+            "test_obligation": "supported",
+            "contract_authority": "supported"}, (body, finding)
+    assert not is_stub(code[0])
+
+    # Missing code: contract stays authoritative, test cannot verify.
+    finding = decide(req, [], plain, known_code=[], known_tests=plain)
+    assert finding.axes == {
+        "trace": "contradicted", "consistency": "contradicted",
+        "test_obligation": "contradicted",
+        "contract_authority": "supported"}, finding
