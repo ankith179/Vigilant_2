@@ -46,6 +46,14 @@ TEST_PROJECTS = ("evaluation", "rules", "agents", "diagnostics",
 # the first round. Dev may be inspected/tuned; test runs once.
 FRESH_DEV_PROJECTS = ("calendar", "heapq", "statistics")
 FRESH_TEST_PROJECTS = ("difflib", "posixpath", "parse", "base64")
+# Round 3 after retrieval sprint: stdlib projects unused in rounds
+# 1-2, test only, run once, no tuning on it.
+ROUND3_TEST_PROJECTS = ("bisect", "fractions", "plistlib", "quopri",
+                        "uuid", "weakref", "sched", "pprint")
+# Round 4 after KG reserved-slot fix (tuned on dev only): stdlib
+# projects unused in rounds 1-3, test only, run once, no tuning.
+ROUND4_TEST_PROJECTS = ("argparse", "configparser", "csv", "decimal",
+                        "glob", "random", "string", "tarfile")
 
 
 def _source_files():
@@ -56,6 +64,11 @@ def _source_files():
     for name in ("textwrap.py", "fnmatch.py", "shlex.py",
                  "calendar.py", "heapq.py", "statistics.py",
                  "difflib.py", "posixpath.py", "base64.py",
+                 "bisect.py", "fractions.py", "plistlib.py",
+                 "quopri.py", "uuid.py", "weakref.py", "sched.py",
+                 "pprint.py", "argparse.py", "configparser.py",
+                 "csv.py", "decimal.py", "glob.py", "random.py",
+                 "string.py", "tarfile.py",
                  os.path.join("urllib", "parse.py"),
                  os.path.join("json", "encoder.py"),
                  os.path.join("json", "decoder.py")):
@@ -138,6 +151,20 @@ def build_fresh(limit=60):
                        prefix="fresh", origin="real-code-mined-v2")
 
 
+def build_round3(limit=40):
+    """Round-3 test only: new stdlib projects, run once."""
+    return build_cases(limit=limit, dev_projects=(),
+                       test_projects=ROUND3_TEST_PROJECTS,
+                       prefix="round3", origin="real-code-mined-v3")
+
+
+def build_round4(limit=40):
+    """Round-4 test only: new stdlib projects, run once."""
+    return build_cases(limit=limit, dev_projects=(),
+                       test_projects=ROUND4_TEST_PROJECTS,
+                       prefix="round4", origin="real-code-mined-v4")
+
+
 def _report(cases):
     from evaluation import format_ladder, run_ladder
     digest = hashlib.sha256(json.dumps(
@@ -147,6 +174,8 @@ def _report(cases):
           "no tuning on test")
     for split in ("dev", "test"):
         part = [c for c in cases if c["split"] == split]
+        if not part:
+            continue
         projects = sorted({c["project"] for c in part})
         print(f"\n{split}: n={len(part)} projects={projects}")
         summary = run_ladder(part)
@@ -159,7 +188,9 @@ def _report(cases):
               f"R@10 {on['recall_at_10']:.3f}")
         print(f"KG delta axis-exact "
               f"{on['axis_exact_match'] - off['axis_exact_match']:+.3f} "
-              f"R@10 {on['recall_at_10'] - off['recall_at_10']:+.3f}")
+              f"R@10 {on['recall_at_10'] - off['recall_at_10']:+.3f} "
+              f"complete@10 "
+              f"{on['complete_recall_at_10'] - off['complete_recall_at_10']:+.3f}")
     print("\n95 gate: NOT measured here. Needs frozen gold n>=300, "
           "two reviewers, held-out projects.")
 
@@ -167,6 +198,12 @@ def _report(cases):
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "fresh":
         _report(build_fresh())
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "round3":
+        _report(build_round3())
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "round4":
+        _report(build_round4())
         return
     cases = build_cases()
     _report(cases)

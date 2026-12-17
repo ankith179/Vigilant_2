@@ -2,8 +2,19 @@ from graph import Graph
 import re
 
 from parser import called_names, mentions_req, split_clauses
-from retrieval import Search, rerank
+from retrieval import Search, balance_kinds, rerank
 from rules import criterion_symbols, decide
+
+# KG reserved-slot merge, tuned on dev splits only (heldout-dev +
+# fresh-dev; pooled R@10 0.772 -> 0.854, complete@10 0.683 -> 0.829
+# vs KG off). The pre-expansion head is preserved verbatim for the
+# first KG_PRESERVE slots; counterparts of the top KG_SEEDS head
+# items may only enter the next KG_RESERVE slots, kind-balanced, so
+# expansion completes evidence without demoting head gold. Seeding
+# from deeper ranks flooded the slots with distractor counterparts.
+KG_PRESERVE = 6
+KG_RESERVE = 4
+KG_SEEDS = 4
 
 
 def call_graph(code_items, test_items):
@@ -40,38 +51,88 @@ def call_graph(code_items, test_items):
     return graph
 
 
+def reserve_merge(base, counterparts, kinds, preserve=None, reserve=None):
+    """Insert KG counterparts into reserved slots after a kept head.
+
+    base is the pre-expansion ranking (the KG-off arm, verbatim).
+    Its first `preserve` items keep their exact positions, so KG
+    expansion can never demote head evidence. Up to `reserve`
+    counterparts follow, kind-balanced (code/test alternating,
+    starting with the kind scarcer in the preserved head), then the
+    rest of base in its original order. Counterparts already in the
+    preserved head are skipped; counterparts deeper in base are
+    promoted into the reserved slot and removed from the tail.
+    """
+    preserve = KG_PRESERVE if preserve is None else preserve
+    reserve = KG_RESERVE if reserve is None else reserve
+    head, rest = base[:preserve], base[preserve:]
+    head_ids = {doc_id for doc_id, _ in head}
+    queues = {kind: [(doc_id, score) for doc_id, score in counterparts
+                      if kinds.get(doc_id) == kind
+                      and doc_id not in head_ids]
+              for kind in ("code", "test")}
+    counts = {kind: sum(1 for doc_id, _ in head
+                         if kinds.get(doc_id) == kind)
+              for kind in queues}
+    order = sorted(queues, key=lambda kind: counts[kind])
+    picked = []
+    while len(picked) < reserve and any(queues.values()):
+        for kind in order:
+            if queues[kind] and len(picked) < reserve:
+                picked.append(queues[kind].pop(0))
+    # Score reserved items at the preserved head's floor so the
+    # evidence picker treats them as head evidence, not tail noise.
+    floor = head[-1][1] if head else 1.0
+    picked = [(doc_id, floor) for doc_id, _ in picked]
+    picked_ids = {doc_id for doc_id, _ in picked}
+    tail = [(doc_id, score) for doc_id, score in rest
+            if doc_id not in picked_ids]
+    return head + picked + tail
+
+
 def retrieve(requirement, code_items, test_items, graph=None, mode="rerank",
              limit=50):
     """Ranked evidence ids for one requirement.
 
-    Modes: bm25 (clause BM25), bm25+rerank (KG off ablation arm),
-    kg (BM25 + 1-2 hop KG expansion, cap 50), rerank (KG + rerank,
-    the full system). Rerank is lexical, not a cross-encoder model.
+    Modes: bm25 (clause BM25 + dense bonus), bm25+rerank (KG off
+    ablation arm), kg (hybrid + KG counterparts in reserved slots),
+    rerank (rerank head preserved + KG counterparts, full system).
+    Rerank is lexical, not a cross-encoder model. Code/test kinds
+    are interleaved in the head of every ranking so tiny test/stub
+    chunks are not buried. KG modes never re-sort the pre-expansion
+    head: expansion only fills reserved slots after it, because the
+    old bonus-merge demoted gold the rerank had already placed.
     """
     items = code_items + test_items
     documents = {item.id: item.text for item in items}
+    kinds = {item.id: item.kind for item in items}
     search = Search([(item.id, item.text) for item in items])
-    ranked = search.search(requirement.text, limit=limit, clauses=True)
+    ranked = search.hybrid(requirement.text, limit=limit)
     if mode == "bm25":
-        return ranked
+        return balance_kinds(ranked, kinds)
     if mode == "bm25+rerank":  # KG off: same rerank, no expansion
-        return rerank(requirement.text, ranked, documents, limit=limit)
+        return balance_kinds(
+            rerank(requirement.text, ranked, documents, limit=limit),
+            kinds)
     graph = graph or call_graph(code_items, test_items)
-    # Normalise BM25 to [0, 1] first, else raw scores dwarf the decayed
-    # KG expansion scores and expansion can never change the ranking.
-    top = max((score for _, score in ranked), default=0.0) or 1.0
-    ranked = [(doc_id, score / top) for doc_id, score in ranked]
-    seeds = [(doc_id, score) for doc_id, score in ranked[:10] if score > 0]
-    expanded = graph.expand(seeds, hops=2, cap=50)
-    merged = dict(ranked)
-    seed_ids = {doc_id for doc_id, _ in seeds}
-    for doc_id, score in expanded:
-        if doc_id not in seed_ids:  # KG neighbour bonus on top of BM25
-            merged[doc_id] = merged.get(doc_id, 0.0) + score
-    ranked = sorted(merged.items(), key=lambda item: -item[1])[:limit]
+    # Pre-expansion head, identical to the matched KG-off arm.
     if mode == "kg":
-        return ranked
-    return rerank(requirement.text, ranked, documents, limit=limit)
+        base = balance_kinds(ranked, kinds)
+    else:
+        base = balance_kinds(
+            rerank(requirement.text, ranked, documents, limit=limit),
+            kinds)
+    # Seeds are the top of the preserved head itself: their KG
+    # counterparts are the missing half of evidence already found.
+    # Normalise to [0, 1], else raw scores dwarf expansion scores.
+    top = max((score for _, score in base), default=0.0) or 1.0
+    seeds = [(doc_id, score / top) for doc_id, score in base[:KG_SEEDS]
+             if score > 0]
+    seed_ids = {doc_id for doc_id, _ in seeds}
+    counterparts = [(doc_id, score)
+                    for doc_id, score in graph.expand(seeds, hops=2, cap=50)
+                    if doc_id not in seed_ids and doc_id in kinds]
+    return reserve_merge(base, counterparts, kinds)[:limit]
 
 
 def pick_evidence(ranked, code_items, test_items, per_kind=3, floor=0.3):

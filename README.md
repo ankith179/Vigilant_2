@@ -18,11 +18,14 @@ Current honest result is not 95% yet. See "Measured so far" below.
   symbol with unchanged requirement is stale drift. Expansion is
   1-2 hops, capped at 50.
 - Retrieval: AST chunks (function/class/method, symbol + docstring +
-  calls header), clause-level BM25 queries, KG expansion, then a
-  deterministic lexical rerank. The rerank is NOT a cross-encoder
-  model; it scores symbol overlap, clause coverage, phrase overlap,
-  exact numbers and rare-word overlap. A real cross-encoder can
-  replace it later behind the same function.
+  calls header), stemmed clause-level BM25 plus a small dense
+  hash-embedding bonus (real embeddings only when
+  VIGILANT_EMBED_MODEL is set and importable, hash fallback), KG
+  expansion from top-20 seeds, code/test kind interleaving in the
+  ranking head, then a deterministic lexical rerank. The rerank is
+  NOT a cross-encoder model; it scores incoming rank, symbol overlap
+  including compound substrings and acronyms, clause coverage,
+  phrase overlap, exact numbers and rare-word overlap.
 - Retrieval edges are candidate status only, never coverage evidence;
   promoted links need req-id mention, real calls, transitive
   req->code->test, or a criterion test calling subject-matching code.
@@ -91,6 +94,19 @@ helps: bm25 to bm25+kg lifts Recall@10 0.237 to 0.338, complete@10
 0.000 to 0.200, axis-exact 0.300 to 0.425. So KG value is shown
 pre-rerank and in structure, not yet end-to-end after rerank, and
 not on held-out gold.
+
+KG expansion no longer re-sorts the ranking (that demoted gold the
+rerank had placed: fresh-dev Recall@10 0.858 off vs 0.765 on). The
+pre-expansion head is preserved verbatim for 6 slots and KG
+counterparts of the top-4 head items enter 4 reserved, kind-balanced
+slots, tuned on dev splits only. Dev after the fix: heldout-dev
+Recall@10 0.607 to 0.714, complete@10 0.500 to 0.714; fresh-dev
+0.858 to 0.926 and 0.778 to 0.889; freeze-120 tied, no demotion.
+Fresh round-4 held-out (`python heldout.py round4`, 40 cases from
+argparse/configparser/glob/random/tarfile, projects unused in
+rounds 1-3, run once, provisional one-author labels, not gold):
+KG off Recall@10 0.781, complete@10 0.688, axis-exact 0.500;
+KG on 0.875, 0.875, 0.675. Delta +0.094 / +0.188 / +0.175.
 
 C01-C36 benchmark (`python main.py bench`, KG on and off): KG on
 pass=36 partial=0 fail=0, link precision/recall/F1 0.969/0.989/0.979
