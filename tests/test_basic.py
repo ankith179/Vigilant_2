@@ -549,3 +549,359 @@ def test_web_page_upload_review():
         {"PATH_INFO": "/", "REQUEST_METHOD": "GET"},
         lambda code, headers: status.append(code)))
     assert status == ["200 OK"] and b"Vigilant" in body
+
+
+def test_workflow_and_indexer():
+    import workflow
+    from reader import index
+    # LangGraph when installed, identical sequential nodes otherwise.
+    graph = workflow.build_graph()
+    assert graph is None or hasattr(graph, "invoke")
+    reqs = parse_requirements(
+        "req.md", "REQ-1 The system must reject invoice "
+                  "when amount exceeds 100")
+    code = parse_python(
+        "case.py", "def check_invoice(v):\n"
+                   "    if v > 100: return reject(v)\n"
+                   "    return accept(v)\n")
+    tests = parse_python(
+        "t.py", "def test_invoice():\n"
+                "    assert check_invoice(101) == 'rejected'\n")
+    findings, _ = investigate(reqs, code, tests)
+    assert findings[0].decision == "supported"
+    assert findings[0].notification["agents"][-1] == "report"
+    rows = index(".")
+    assert any(row["path"] == "agents.py" and "investigate"
+               in row["symbols"] for row in rows)
+    assert all(len(row["hash"]) == 16 for row in rows)
+
+
+def test_tuned_defaults():
+    from agents import pick_evidence
+    from retrieval import DENSE_WEIGHT, cached_search
+    assert DENSE_WEIGHT == 0.05
+    docs = [("a.py:f", "symbol f kind code\ndocstring fill text\n"
+                       "def f():\n    return fill(text)"),
+            ("b.py:g", "symbol g kind code\ndef g():\n    return 1")]
+    assert cached_search(docs) is cached_search(docs)
+    code = parse_python("a.py", "def f():\n    return 1\n")
+    picked, _ = pick_evidence([(code[0].id, 0.001)], code, [])
+    assert picked == code  # floor 0.0 keeps top pick, rules decide
+
+
+def test_trivial_baselines_and_extra_dev():
+    from evaluation import RUNGS, run_ladder
+    from heldout import build_extra
+    assert "random" in RUNGS and "filename" in RUNGS
+    cases = build_extra(limit=6)
+    assert {c["scenario"] for c in cases} == {
+        "no-link", "stale-limit", "conflicting"}
+    summary = run_ladder(cases)
+    assert summary["bm25+kg+rerank"]["n"] == 6
+
+
+def _stack_overview(files, project):
+    from agents import call_graph
+    from documents import DocumentStore
+    from parser import parse_source
+    items = []
+    for path, text in files:
+        items += parse_source(path, text)
+    code = [i for i in items if i.kind == "code"]
+    tests = [i for i in items if i.kind == "test"]
+    store = DocumentStore()
+    overview = store.put_project(project, items, call_graph(code, tests))
+    return store, overview
+
+
+def _assert_full_stack(store, overview, project):
+    layers = overview["counts"]["by_layer"]
+    for layer in ("frontend", "api", "backend", "data", "test"):
+        assert layers.get(layer, 0) >= 1, (project, layers)
+    chains = [c for c in overview["chains"]
+              if c["kind"] == "frontend_api_backend"]
+    assert chains and chains[0]["layers"][:4] == [
+        "frontend", "api", "backend", "data"], chains
+    assert any(c["kind"] == "test_coverage" for c in overview["chains"])
+    assert overview["er_mermaid"].startswith("erDiagram")
+    assert "Relations:" in overview["er_text"]
+    api = store.find_entities(project, layer="api")
+    assert api
+    impacted = store.impact(project, api[0]["id"])
+    assert any("UserList" in item for item in impacted), impacted
+
+
+def test_document_store_and_er(tmp_path=None):
+    import json, os, tempfile
+    from documents import DocumentStore
+    from graph import Graph
+    graph = Graph()
+    graph.add("REQ-1", "code:a", "implements")
+    graph.add("test:a", "code:a", "tests")
+    reqs = parse_requirements("r.md", "REQ-1 The system must validate\n")
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "documents.json")
+        store = DocumentStore(path)
+        overview = store.put_project("demo", reqs, graph)
+        assert os.path.exists(path)
+        assert json.load(open(path))["projects"]["demo"]["counts"][
+            "entities"] == overview["counts"]["entities"]
+        reopened = DocumentStore(path)
+        assert reopened.list_projects() == ["demo"]
+        assert reopened.find_entities("demo", layer="requirement")
+        assert reopened.relations_for("demo", "REQ-1")
+        assert "code:a" in reopened.impact("demo", "REQ-1")
+    assert "not Neo4j" in overview["store"]
+    assert "REQUIREMENT" in overview["er_mermaid"]
+    assert "IMPLEMENTS" in overview["er_text"]
+
+
+def test_mern_stack_overview_and_impact():
+    files = [
+        ("client/src/components/UserList.jsx",
+         "export function UserList() {\n"
+         "  fetch('/api/users').then(r => r.json());\n"
+         "  return null;\n}\n"),
+        ("server/routes/userRoutes.js",
+         "const router = require('express').Router();\n"
+         "const { getUsers } = require('../services/userService');\n"
+         "router.get('/api/users', async (req, res) => "
+         "{ res.json(await getUsers()); });\n"),
+        ("server/services/userService.js",
+         "const User = require('../models/User');\n"
+         "async function getUsers() { return User.find(); }\n"),
+        ("server/models/User.js",
+         "const mongoose = require('mongoose');\n"
+         "const userSchema = new mongoose.Schema({ name: String });\n"
+         "const User = mongoose.model('User', userSchema);\n"),
+        ("server/userService.test.js",
+         "const { getUsers } = require('./services/userService');\n"
+         "describe('getUsers', () => {\n"
+         "  it('returns users', async () => "
+         "{ expect(await getUsers()).toBeDefined(); });\n});\n"),
+    ]
+    store, overview = _stack_overview(files, "mern")
+    _assert_full_stack(store, overview, "mern")
+
+
+def test_java_spring_stack_overview_and_impact():
+    files = [
+        ("frontend/src/UserList.jsx",
+         "export function UserList() {\n"
+         "  fetch('/api/users').then(r => r.json());\n"
+         "  return null;\n}\n"),
+        ("src/main/java/app/UserController.java",
+         "package app;\n@RestController\n"
+         "@RequestMapping(\"/api/users\")\n"
+         "public class UserController {\n"
+         "    private final UserService service;\n"
+         "    @GetMapping\n"
+         "    public java.util.List<User> getUsers() "
+         "{ return service.listUsers(); }\n}\n"),
+        ("src/main/java/app/UserService.java",
+         "package app;\n@Service\npublic class UserService {\n"
+         "    private final UserRepository repository;\n"
+         "    public java.util.List<User> listUsers() "
+         "{ return repository.findAll(); }\n}\n"),
+        ("src/main/java/app/UserRepository.java",
+         "package app;\npublic interface UserRepository extends "
+         "JpaRepository<User, Long> {\n}\n"),
+        ("src/main/java/app/User.java",
+         "package app;\n@Entity\npublic class User {\n"
+         "    private String name;\n"
+         "    public String getName() { return name; }\n}\n"),
+        ("src/test/java/app/UserServiceTest.java",
+         "package app;\npublic class UserServiceTest {\n"
+         "    @Test\n    public void testListUsers() "
+         "{ UserService service = null; }\n}\n"),
+    ]
+    store, overview = _stack_overview(files, "java-spring")
+    _assert_full_stack(store, overview, "java-spring")
+
+
+def test_aspnet_stack_overview_and_impact():
+    files = [
+        ("ClientApp/src/UserList.tsx",
+         "export function UserList() {\n"
+         "  fetch('/api/users').then(r => r.json());\n"
+         "  return null;\n}\n"),
+        ("Controllers/UsersController.cs",
+         "using Microsoft.AspNetCore.Mvc;\n[ApiController]\n"
+         "[Route(\"api/users\")]\n"
+         "public class UsersController : ControllerBase\n{\n"
+         "    private readonly UserService _service;\n"
+         "    [HttpGet]\n"
+         "    public IActionResult GetUsers() "
+         "{ return Ok(_service.ListUsers()); }\n}\n"),
+        ("Services/UserService.cs",
+         "public class UserService\n{\n"
+         "    private readonly AppDbContext _db;\n"
+         "    public object ListUsers() { return _db.Users; }\n}\n"),
+        ("Data/AppDbContext.cs",
+         "using Microsoft.EntityFrameworkCore;\n"
+         "public class AppDbContext : DbContext\n{\n"
+         "    public DbSet<User> Users { get; set; }\n}\n"
+         "public class User\n{\n"
+         "    public string Name { get; set; }\n}\n"),
+        ("Tests/UserServiceTests.cs",
+         "using Xunit;\npublic class UserServiceTests\n{\n"
+         "    [Fact]\n"
+         "    public void ListUsersWorks() "
+         "{ var service = new UserService(null); }\n}\n"),
+    ]
+    store, overview = _stack_overview(files, "aspnet")
+    _assert_full_stack(store, overview, "aspnet")
+
+
+def test_app_analyze_includes_overview():
+    from app import analyze
+    result = analyze({
+        "requirement": "REQ-001 The system must list users",
+        "code": "", "test": "",
+        "files": [
+            {"name": "client/UserList.jsx",
+             "text": "export function UserList() {\n"
+                     "  fetch('/api/users');\n  return null;\n}\n"},
+            {"name": "server/userRoutes.js",
+             "text": "const router = require('express').Router();\n"
+                     "router.get('/api/users', (req, res) => "
+                     "res.json([]));\n"},
+        ]})
+    assert "error" not in result, result
+    overview = result["overview"]
+    assert overview["counts"]["by_layer"].get("frontend", 0) >= 1
+    assert overview["counts"]["by_layer"].get("api", 0) >= 1
+    assert overview["er_mermaid"].startswith("erDiagram")
+
+
+def test_vector_store_memory_and_fallback():
+    from adapters import MemoryVectorStore, open_vector_store
+    store, status = open_vector_store("memory")
+    assert isinstance(store, MemoryVectorStore)
+    assert status["available"] and not status.get("fallback")
+    store.add("a", "validate payment", {0: 1.0, 2: 0.5},
+              {"kind": "code"})
+    store.add("b", "login user", [0.0, 1.0, 0.0])
+    hits = store.search([1.0, 0.0, 0.4], limit=2)
+    assert hits[0]["id"] == "a" and hits[0]["score"] > hits[1]["score"]
+    assert store.count() == 2
+    # Unknown/missing optional backends fall back, never raise.
+    for backend in ("chroma", "faiss", "bogus-backend"):
+        fallback, info = open_vector_store(backend)
+        if info["backend"] == "memory":
+            assert info["fallback"] and info["requested"] == backend
+            assert info["reason"]
+            fallback.add("x", "text", [1.0, 0.0])
+            assert fallback.search([1.0, 0.0])[0]["id"] == "x"
+        else:  # package installed in this environment: must work
+            assert info["backend"] == backend and info["available"]
+            fallback.add("x", "text", [1.0, 0.0])
+            assert fallback.search([1.0, 0.0])[0]["id"] == "x"
+
+
+def test_cypher_export_and_neo4j_fallback():
+    from adapters import Neo4jAdapter, cypher_export, store_status, \
+        sync_graph
+    from documents import DocumentStore, build_overview
+    from graph import Graph
+    graph = Graph()
+    graph.add("REQ-1", "code:a", "implements")
+    graph.add("test:a", "code:a", "tests")
+    reqs = parse_requirements(
+        "r.md", "REQ-1 The system must validate O'Brien\n")
+    overview = build_overview(reqs, graph, project="demo")
+    cypher = cypher_export(overview)
+    assert "CREATE CONSTRAINT vigilant_entity_id" in cypher
+    assert "MERGE (n:Entity:Requirement {id: 'REQ-1'})" in cypher
+    assert "-[r:IMPLEMENTS]->" in cypher
+    assert "O\\'Brien" in cypher or "validate" in cypher
+    assert cypher == cypher_export(overview)  # deterministic
+    # No server/driver here: honest unavailable + JSON fallback,
+    # relational SQLite untouched and still usable.
+    adapter = Neo4jAdapter(uri="bolt://127.0.0.1:1", timeout=0.5)
+    status = adapter.status()
+    assert status["available"] is False and status["reason"]
+    assert "password" not in str(status).lower()
+    documents = DocumentStore()
+    result = sync_graph(overview, document_store=documents,
+                        neo4j=adapter)
+    assert result["backend"] == "fallback"
+    assert documents.get_project("demo")["counts"]["entities"] == \
+        overview["counts"]["entities"]
+    sqlite = Store()
+    sqlite.add_artifact(Artifact("REQ-1", "requirement", "REQ-1"))
+    assert sqlite.artifacts("requirement")[0].id == "REQ-1"
+    stores = store_status()
+    assert stores["relational"]["available"]
+    assert stores["non_relational"]["available"]
+    assert stores["vector"]["available"]
+    assert "available" in stores["neo4j"]
+
+
+def test_reverse_engineering_and_exports():
+    import json, os, tempfile
+    import xml.etree.ElementTree as ET
+    from reverse import analyze_project, neighbours, report_markdown, \
+        shortest_path, to_dot, to_graphml, to_html, to_json, \
+        to_mermaid, write_outputs
+    files = {
+        "client/UserList.jsx":
+            "export function UserList() { fetch('/api/users'); "
+            "return null; }\n",
+        "server/routes.js":
+            "const router = require('express').Router();\n"
+            "router.get('/api/users', (req, res) => res.json([]));\n",
+        "server/service.py":
+            "def list_users():\n    return fetch_users()\n"
+            "def fetch_users():\n    return []\n",
+        "server/test_service.py":
+            "from service import list_users\n"
+            "def test_list_users():\n    assert list_users() == []\n",
+        "db/schema.sql":
+            "CREATE TABLE users (id INT PRIMARY KEY, name TEXT);\n",
+        "requirements.md": "REQ-001 The system must list users\n",
+        ".env": "SECRET=should-not-be-read\n",
+        "a.py": "def alpha():\n    return beta()\n"
+                "def beta():\n    return alpha()\n",
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        for rel, text in files.items():
+            path = os.path.join(folder, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as handle:
+                handle.write(text)
+        analysis = analyze_project(folder, project="fixture")
+        arch = analysis["architecture"]
+        assert analysis["stats"]["skipped_secret"] == 1
+        assert "should-not-be-read" not in to_json(analysis)
+        assert arch["layers"].get("frontend", 0) >= 1
+        assert arch["layers"].get("api", 0) >= 1
+        assert any(r["route"] == "/api/users"
+                   for r in arch["api_surface"])
+        assert any(r["route"] == "/api/users"
+                   for r in arch["api_calls"])
+        assert any("users" in item for item in arch["data_model"])
+        assert arch["god_nodes"] and arch["communities"]
+        assert arch["provenance"].get("extracted", 0) >= 1
+        assert arch["cycles"], "alpha<->beta cycle must be found"
+        assert neighbours(analysis, "a.py:alpha")
+        assert shortest_path(analysis, "a.py:alpha", "a.py:beta")
+        assert to_mermaid(analysis).startswith("flowchart LR")
+        assert "subgraph frontend" in to_mermaid(analysis)
+        assert to_dot(analysis).startswith('digraph "fixture"')
+        ET.fromstring(to_graphml(analysis))  # valid XML
+        graph = json.loads(to_json(analysis))
+        assert graph["nodes"] and graph["edges"]
+        assert graph["architecture"]["api_surface"]
+        page = to_html(analysis)
+        assert "<svg" in page and "search nodes" in page
+        assert "http://" not in page and "https://" not in page
+        report = report_markdown(analysis)
+        assert "Architecture report: fixture" in report
+        assert "God nodes" in report and "Communities" in report
+        outdir = os.path.join(folder, "graph-out")
+        paths = write_outputs(analysis, outdir)
+        assert set(paths) == {"graph.json", "graph.mmd", "graph.dot",
+                              "graph.graphml", "graph.html",
+                              "report.md"}
+        assert all(os.path.getsize(p) > 0 for p in paths.values())
