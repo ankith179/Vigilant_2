@@ -3,6 +3,7 @@ import os
 
 from agents import investigate
 from evaluation import build_manifest, format_ladder, load_cases, run_ladder
+from documents import DocumentStore
 from parser import parse_python, parse_requirements
 
 SAMPLE_REQUIREMENTS = """
@@ -70,6 +71,10 @@ def demo():
         if finding.suggested_change:
             print("  change:", finding.suggested_change)
     print("graph edges:", len(graph.edges))
+    overview = DocumentStore().put_project(
+        "demo", requirements + code_items + test_items, graph)
+    print()
+    print(overview["overview_text"])
     return findings
 
 
@@ -90,14 +95,71 @@ def evaluate(path=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Vigilant")
-    parser.add_argument("command", choices=["demo", "eval", "bench"], nargs="?",
+    parser.add_argument("command", choices=["demo", "eval", "bench", "overview", "stores", "cypher", "reverse", "scenarios"], nargs="?",
                         default="demo")
     parser.add_argument("path", nargs="?", default=None,
-                        help="cases.jsonl for eval, e.g. freeze-100/cases.jsonl")
+                        help="cases.jsonl for eval, project dir for reverse")
+    parser.add_argument("--out", default=None,
+                        help="reverse: output dir for graph exports")
     args = parser.parse_args()
     if args.command == "bench":
         from benchmark import format_ablation, run_ablation
         print(format_ablation(run_ablation()))
+    elif args.command == "overview":
+        requirements = parse_requirements("requirements.md",
+                                          SAMPLE_REQUIREMENTS)
+        items = parse_python("payments.py", SAMPLE_CODE)
+        code_items = [i for i in items if i.kind == "code"]
+        test_items = [i for i in items if i.kind == "test"]
+        findings, graph = investigate(requirements, code_items, test_items)
+        overview = DocumentStore().put_project(
+            "demo", requirements + code_items + test_items, graph)
+        print(overview["overview_text"])
+        print()
+        print(overview["er_mermaid"])
+        print()
+        print(overview["er_text"])
+    elif args.command in ("stores", "cypher"):
+        import json as _json
+        from adapters import cypher_export, store_status
+        if args.command == "stores":
+            print(_json.dumps(store_status(), indent=2))
+        else:
+            requirements = parse_requirements("requirements.md",
+                                              SAMPLE_REQUIREMENTS)
+            items = parse_python("payments.py", SAMPLE_CODE)
+            code_items = [i for i in items if i.kind == "code"]
+            test_items = [i for i in items if i.kind == "test"]
+            _, graph = investigate(requirements, code_items, test_items)
+            overview = DocumentStore().put_project(
+                "demo", requirements + code_items + test_items, graph)
+            print(cypher_export(overview), end="")
+    elif args.command == "reverse":
+        from reverse import analyze_project, report_markdown, \
+            write_outputs
+        analysis = analyze_project(args.path or ".")
+        print(report_markdown(analysis))
+        if args.out:
+            for name, path in write_outputs(analysis, args.out).items():
+                print("wrote", name, path)
+    elif args.command == "scenarios":
+        # path: dev | heldout | tune | real (default: both splits)
+        from scenarios import (format_report, real_github_projects,
+                               run_scenarios, tune_on_dev)
+        if args.path == "tune":
+            tuning = tune_on_dev()
+            print("tuning on dev only; defaults kept unless a "
+                  "frozen choice is adopted deliberately")
+            for row in tuning["grid"]:
+                print(row)
+            print("best:", tuning["best"])
+            print("current defaults:", tuning["current_defaults"])
+        elif args.path == "real":
+            for row in real_github_projects():
+                print(row)
+        else:
+            split = args.path if args.path in ("dev", "heldout") else None
+            print(format_report(run_scenarios(split=split)))
     elif args.command == "eval":
         evaluate(args.path)
     else:

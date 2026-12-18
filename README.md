@@ -1,195 +1,234 @@
 # Vigilant
 
-LLM and RAG enhanced agentic framework for continuous software
-traceability and consistency assurance across requirements, code and tests.
+Local-first traceability and change-impact checker for
+requirements, code and tests. Retrieval proposes, the knowledge
+graph links, deterministic rules decide, a local LLM judges only
+unresolved findings, and a human approves. Nothing is auto-edited.
 
-Target: 95% decision exact-match on a frozen held-out test set.
-Current honest result is not 95% yet. See "Measured so far" below.
+Target: 95% decision exact-match on frozen held-out gold.
+**Not reached yet.** See Accuracy.
 
-## Idea
+## Download and run on your system
 
-- Knowledge graph is the core, typed and separate from retrieval:
-  nodes Requirement, Clause, Symbol, Test, File, Commit, Diagnostic;
-  edges IMPLEMENTS, VERIFIES, CALLS, DEPENDS_ON, MODIFIED_IN, COVERS,
-  DERIVED_FROM, each with provenance (deterministic, heuristic or llm;
-  llm edges are never upgraded) and revision. Stale edges are
-  invalidated on change and never expand or prove. Structural rules:
-  implemented requirement with no VERIFIES path is a test gap; changed
-  symbol with unchanged requirement is stale drift. Expansion is
-  1-2 hops, capped at 50.
-- Retrieval: AST chunks (function/class/method, symbol + docstring +
-  calls header), stemmed clause-level BM25 plus a small dense
-  hash-embedding bonus (real embeddings only when
-  VIGILANT_EMBED_MODEL is set and importable, hash fallback), KG
-  expansion from top-20 seeds, code/test kind interleaving in the
-  ranking head, then a deterministic lexical rerank. The rerank is
-  NOT a cross-encoder model; it scores incoming rank, symbol overlap
-  including compound substrings and acronyms, clause coverage,
-  phrase overlap, exact numbers and rare-word overlap.
-- Retrieval edges are candidate status only, never coverage evidence;
-  promoted links need req-id mention, real calls, transitive
-  req->code->test, or a criterion test calling subject-matching code.
-- Deterministic rules give the final decision (headline plus four
-  axes: trace, consistency, test_obligation, contract_authority).
-  The LLM judge runs only when rules abstain, cites real evidence,
-  and returns strict JSON; otherwise the finding stays unresolved.
-- Confidence estimates P(all four axes correct). Below 0.55 the
-  finding is marked abstained. Abstaining never changes the strict
-  decision; it only feeds selective accuracy, reported separately.
-- Evidence for every finding: file, line, revision, related
-  requirement and test.
-- Editor use is local first: open a folder, index locally, see
-  affected artifacts and possible errors on save. Python core,
-  Rust indexer later.
+You need Python 3.11 or newer. No API key, no `.env` file.
 
-## Agents, RAG, LLM, evidence, human levels
+1. Download the whole project: on GitHub open
+   https://github.com/ankith179/Vigilant_2 , click **Code**,
+   then **Download ZIP**, and unzip it.
+   Or clone it:
 
-11 agents, each one stage in `agents.py` (`AGENTS` registry):
-requirement (clauses, obligation), code (AST symbols, calls, stubs),
-test (criterion tests, missing tests), retrieval (RAG evidence),
-graph (typed KG, expansion, stale edges), traceability (promoted vs
-candidate links), consistency (four-axis rules), diagnostics (static,
-type, dependency, safety), change impact (only on changed symbols),
-evidence (verify spans, reconcile disagreement, optional LLM judge),
-report (evidence, human level, notification, change preview).
-Conditional routing: change impact only with changed symbols, LLM
-only on unresolved or abstained findings, report always last.
-Unsupported claims without evidence are rejected in reconciliation.
+   ```bash
+   git clone https://github.com/ankith179/Vigilant_2.git
+   cd Vigilant_2
+   ```
 
-RAG in `retrieval.py`: AST chunks are searched by clause-level BM25
-plus dense vectors (signed hash embeddings by default, real
-embeddings only when VIGILANT_EMBED_MODEL is set and importable),
-then KG counterparts complete code/test evidence in reserved slots,
-then deterministic lexical rerank. Retrieval proposes candidates
-only; promoted KG links and rules decide. RAG does not generate the
-answer by itself.
+2. Optional virtual environment and dependencies. The web page
+   and CLI run on the Python standard library alone; these
+   packages only add LangGraph wiring and serving options.
 
-LLM in `llm.py`: local Ollama, qwen3:8b default, qwen3:14b GPU
-config, temperature 0, seed 0, context 16384 tokens, evidence budget
-12000 chars, timeout 30s, strict JSON with four axes and cited
-evidence ids. Enable with VIGILANT_USE_LLM=1. Timeout, invalid JSON
-or unknown evidence id falls back to unresolved. No API key, no
-secrets, no code execution from model output, no auto edit.
+   Windows (PowerShell):
 
-Evidence checked per finding (`report.py`, `models.py`): requirement,
-code and test file, line, symbol, revision, KG path, decision axes,
-confidence, diagnostics and agent trace. Human levels: L0 auto
-proven supported high confidence, L1 notify information, L2 review
-contradicted warning, L3 approve suggested test or fix before
-anything runs or changes, L4 manual unresolved or conflict.
-Notifications carry evidence, KG path, agents, suggested change
-preview and auto_edit false. Suggested changes are previews only;
-a human approves every test run and every code change.
+   ```powershell
+   py -m venv .venv
+   .venv\Scripts\Activate.ps1
+   py -m pip install -r requirements.txt
+   ```
 
-## Run
+   Linux / Mac:
+
+   ```bash
+   python3 -m venv .venv
+   source .venv/bin/activate
+   python3 -m pip install -r requirements.txt
+   ```
+
+3. Run the web page, then open http://127.0.0.1:8000
+
+   Windows: `py app.py`
+   Linux / Mac: `python3 app.py`
+
+   Upload a project zip or files, or paste requirement, code and
+   test. Step 4 is the live change demo: pick a scenario, edit
+   the after code or API, and see frontend and backend impact in
+   both directions, decision before and after, and human level.
+
+4. Or run the CLI:
+
+   ```bash
+   python3 main.py demo        # sample findings
+   python3 main.py bench       # C01-C36 bench, KG on/off
+   python3 main.py scenarios   # 196 scenario checks
+   python3 main.py overview    # entities, chains, ER diagram
+   python3 main.py reverse path/to/project --out graph-out
+   python3 main.py stores      # database adapter status
+   ```
+
+   On Windows use `py` instead of `python3`.
+
+### Optional: local LLM (Ollama)
+
+Rules decide without it. For the unresolved-only judge, install
+Ollama from https://ollama.com , then:
 
 ```bash
-python main.py demo
-python main.py eval                      # tiny synthetic ladder demo
-python main.py eval path/to/cases.jsonl  # baseline ladder on cases
-python main.py bench                     # C01-C36 fixtures
-python -m pytest -q                      # or run test functions directly
+ollama pull qwen3:8b     # default, CPU friendly
+ollama pull qwen3:14b    # optional, GPU
 ```
 
-Local web page, standard library only, plain human UI:
+Tick "Use local Ollama LLM judge only if unresolved" in the web
+page, or set `VIGILANT_USE_LLM=1` for the CLI. Timeout or invalid
+output falls back to unresolved. No cloud call is made.
 
-```bash
-python app.py
-# open http://127.0.0.1:8000
-```
+### Optional: Rust indexer
 
-Upload project zip or files, or paste requirement, code and test.
-Choose qwen3:8b or qwen3:14b only. Results show evidence table,
-agent list and status, human review buttons for L2 review, L3
-approve change or test, and L4 manual unresolved. Download local
-run instructions from the page. No auto edit.
+Python is the main language. `indexer/` is a small std-only Rust
+file indexer and is not required to run Vigilant. With Rust
+installed: `cargo build --release --manifest-path indexer/Cargo.toml`
 
-## Measured so far
+### Optional: vector DB and Neo4j
 
-Baseline ladder on the freeze-100 candidate set (120 synthetic cases,
-provisional labels, NOT gold, no two-reviewer adjudication yet).
-Corpus is all 120 cases' code/test chunks, so retrieval beats
-distractors from other cases. These numbers prove nothing about real
-accuracy; they only show the ladder works and where it is weak.
+Defaults need neither. `requirements-optional.txt` lists Chroma,
+FAISS and the Neo4j driver; `adapters.py` falls back to local
+stores when a package or server is missing. Neo4j settings come
+from `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` environment
+variables only. Export Cypher with `python3 main.py cypher`.
+
+## System architecture
 
 ```text
-rung              R@10   R@50  compl@10  axis-exact  consist  selective  coverage  ECE
-rules-only        0.000  0.000  0.000     0.250       0.417    1.000      0.083     0.178
-bm25              0.237  1.000  0.000     0.300       0.492    0.172      0.775     0.662
-bm25+rerank       0.908  1.000  0.900     0.992       0.992    0.990      0.833     0.198
-bm25+kg           0.338  1.000  0.200     0.425       0.600    0.310      0.833     0.568
-bm25+kg+rerank    0.908  1.000  0.900     0.992       0.992    0.990      0.833     0.198
-oracle            1.000  1.000  1.000     1.000       1.000    1.000      0.833     0.206
+Upload / paste / editor change
+        |
+        v
+Parser + Reader          AST and declaration chunks, git, files
+        |
+        v
+Store + Knowledge Graph  SQLite edges + JSON documents, typed
+        |                links with provenance and revision
+        v
+Retrieval (RAG)          clause BM25 + dense hash/MiniLM vectors
+        |                + KG expansion + deterministic rerank
+        v
+LangGraph, 11 agents     requirement, code, test, retrieval,
+        |                graph, traceability, consistency,
+        |                diagnostics, change impact, evidence,
+        |                report
+        v
+Rules decide             four axes; LLM judge only if unresolved
+        |
+        v
+Human levels             L0 auto, L1 notify, L2 review,
+        |                L3 approve, L4 manual
+        v
+Report / web page        evidence, KG path, impact, ER diagram
 ```
 
-Honest reading: axis-exact rose from 0.250 to 0.992 on this
-provisional synthetic set after structural rules landed (candidate-only
-retrieval edges, identity deletion, signed polarity, criterion-test and
-stale-limit checks). This is NOT 95% reached: labels are provisional,
-templates are regular, and the rules were debugged against this same
-set, so the score is inflated. It proves the mechanisms work on
-template cases, nothing about held-out real repositories. Wilson 95%
-for rerank axis-exact is [0.954, 0.999] on n=120 provisional cases.
-Next steps stay: two-reviewer gold labels, real repository cases, a
-clause judge, and calibration fitted on labelled dev data.
+Live change analysis (`live.py`) runs this flow on before and
+after snapshots and diffs them: changed files and entities, KG
+relations added or removed (changed links go stale), impact
+upstream (who uses the changed thing: frontend, tests) and
+downstream (what it calls: backend, data), route breaks, broken
+references after a rename, ER before and after, decision and
+human level before and after.
 
-KG ablation, matched arms on identical cases. Freeze-120: KG off
-(bm25+rerank) and KG on (bm25+kg+rerank) tie at Recall@10 0.908,
-complete@10 0.900, axis-exact 0.992; nDCG@10 0.741 off vs 0.743 on.
-The rerank masks the KG on this synthetic set. Before rerank the KG
-helps: bm25 to bm25+kg lifts Recall@10 0.237 to 0.338, complete@10
-0.000 to 0.200, axis-exact 0.300 to 0.425. So KG value is shown
-pre-rerank and in structure, not yet end-to-end after rerank, and
-not on held-out gold.
+## Code flow
 
-KG expansion no longer re-sorts the ranking (that demoted gold the
-rerank had placed: fresh-dev Recall@10 0.858 off vs 0.765 on). The
-pre-expansion head is preserved verbatim for 6 slots and KG
-counterparts of the top-4 head items enter 4 reserved, kind-balanced
-slots, tuned on dev splits only. Dev after the fix: heldout-dev
-Recall@10 0.607 to 0.714, complete@10 0.500 to 0.714; fresh-dev
-0.858 to 0.926 and 0.778 to 0.889; freeze-120 tied, no demotion.
-Fresh round-4 held-out (`python heldout.py round4`, 40 cases from
-argparse/configparser/glob/random/tarfile, projects unused in
-rounds 1-3, run once, provisional one-author labels, not gold):
-KG off Recall@10 0.781, complete@10 0.688, axis-exact 0.500;
-KG on 0.875, 0.875, 0.675. Delta +0.094 / +0.188 / +0.175.
+1. `parser.py` chunks code into artifacts with symbol, calls and
+   route headers; `reader.py` walks folders and git.
+2. `agents.py` builds the call graph, retrieves evidence per
+   requirement, adds promoted or candidate links.
+3. `workflow.py` runs the 11 agents as a LangGraph StateGraph
+   when installed, identical sequential nodes otherwise.
+4. `rules.py` decides supported, contradicted or unresolved on
+   four axes. `llm.py` asks Ollama only when rules abstain.
+5. `report.py` attaches evidence, KG path, human level and a
+   change preview. `app.py` serves the local web page;
+   `live.py` powers the live change demo.
 
-C01-C36 benchmark (`python main.py bench`, KG on and off): KG on
-pass=36 partial=0 fail=0, link precision/recall/F1 0.969/0.989/0.979
-(TP 93, FP 3, FN 1). KG off pass=30 partial=4 fail=2, link F1 0.042
-(TP 2, FP 0, FN 92; direct req-id links only). Delta: pass +6,
-link F1 +0.937 on authored fixtures, several of them KG-specific
-(indirect test, multi-hop, stale edge, dependency, invalidation),
-so this localizes function, not field accuracy. Partial is not pass.
-Baseline decision match: rules-only 0.111, BM25 0.972, hybrid 1.000,
-graph 1.000; dense and multi-agent not-run, never scored. Runtime
-cases run controlled fixtures in a subprocess with timeout, resource
-limits, no inherited secrets and sockets disabled; that is a safety
-net for verify clicks, not a container sandbox for untrusted code.
+## Components
 
-## Layout
+| File | Work |
+|---|---|
+| `main.py`, `app.py`, `live.py` | CLI, web page, live change demo |
+| `parser.py`, `reader.py` | Code/requirement parsing, file and git reading |
+| `graph.py`, `store.py` | Typed knowledge graph, SQLite store |
+| `documents.py` | JSON document store, layers, chains, ER diagrams |
+| `retrieval.py` | BM25 + dense vectors + KG expansion + rerank |
+| `agents.py`, `workflow.py` | 11 agents, LangGraph wiring |
+| `rules.py`, `diagnostics.py` | Decision rules, static checks |
+| `llm.py` | Optional Ollama judge, strict JSON, evidence cited |
+| `report.py`, `models.py`, `config.py` | Evidence, human levels, types, settings |
+| `reverse.py` | Reverse engineering: architecture, call graph, graph exports |
+| `adapters.py` | Optional Chroma/FAISS vector and Neo4j adapters |
+| `benchmark.py`, `evaluation.py`, `heldout.py`, `scenarios.py` | Bench, ladders, held-out and scenario evaluation |
+| `indexer/` | Optional Rust indexer only |
+| `tests/` | Unit and scenario tests |
 
-Short human file names, Python only for code. No notebooks, no .env.
+## Databases
 
-- `main.py` command line entry, demo and ladder eval
-- `app.py` plain local web page, upload, evidence, human review
-- `config.py` settings from environment
-- `models.py` artifact and finding records
-- `store.py` SQLite storage
-- `parser.py` AST chunking, clause splitting, requirement parsing
-- `graph.py` typed KG, provenance, stale invalidation, structural
-  rules, 1-2 hop capped expansion
-- `retrieval.py` clause BM25 and deterministic lexical rerank
-- `rules.py` deterministic decision rules, confidence, abstain
-- `agents.py` 11 agents, conditional routing, dedupe, reconciliation
-- `llm.py` Ollama qwen3 judge, strict JSON, fallback unresolved
-- `report.py` evidence, human levels L0-L4, notification, previews
-- `heldout.py` held-out real-code evaluation rounds
-- `diagnostics.py` static/type/dependency checks, sandboxed runner,
-  performance timing, tool-failure fallback
-- `reader.py` read-only git commits, diff and commit detection
-- `evaluation.py` exact match, recall, P@k/MRR/nDCG, Wilson CI,
-  SHA-256 manifest, leakage checks, selective, ECE, baseline ladder
-- `benchmark.py` C01-C36 fixtures, link P/R/F1, baselines
-- `tests/test_basic.py` tests
+Both are kept, neither needs a server:
+
+- Relational: SQLite (`vigilant.db`, `store.py`), artifacts and
+  KG edges tables.
+- Non-relational: JSON document store
+  (`vigilant-documents.json`, `documents.py`), one document per
+  project with nested entities and relations, ER diagram export.
+  This is a local JSON store, not Neo4j or MongoDB.
+- Vectors are in memory by default (hash embeddings; MiniLM only
+  when configured). Chroma/FAISS and Neo4j are optional adapters
+  with local fallback.
+
+## Stacks tested
+
+Parsing, KG links, ER and frontend to api to backend to data
+impact chains are tested for Python, Java Spring, ASP.NET C#,
+MERN (React, Express, Mongoose), HTML/CSS and portfolio sites,
+including real GitHub projects (MERN shopping list, Spring REST
+guide, ASP.NET RealWorld, React portfolio, MDN frontend,
+psf/requests). Decision accuracy on Java, ASP.NET and MERN is
+not benchmarked yet; parsers are declaration level, not full
+compilers, and name-based linking can over-connect large
+projects. Impact lists are review candidates, not proof.
+
+## Accuracy, honest
+
+As of 17 Dec 2026 late, after dev-only tuning (coverage gate,
+char-trigram dense, symbol candidates, KG reserve 2/8/4, identity
+and deletion gating; hyperparameters swept on dev only):
+
+- Pooled dev exact-match: **152/172 = 88.4%** (round1 18/21,
+  fresh 27/31, hard paraphrased 36/40, extra 30/30, round7-dev
+  41/50; tuning set, not proof)
+- Fresh round-7 held-out, run once after freeze, 60 cases from
+  stdlib projects unused in rounds 1-6 (ast, dis, doctest,
+  optparse, pathlib, platform, sysconfig, tempfile):
+  **52/60 = 86.7%** exact, Recall@10 86.5%, Wilson95
+  [75.8%, 93.1%]; KG off 71.7%, KG delta +15.0 points.
+  Previous round-6 held-out was 72.5%.
+- Real GitHub full-repo corpus (`realworld.py`, requirement from
+  docstring, whole repo as corpus, scenario mutations; labels
+  provisional): dev repos requests 26/40, click 24/40, dateutil
+  23/37, boltons 18/25. Sealed held-out repos run once:
+  more-itertools 31/50, attrs 27/47, flask 20/30, pooled
+  **78/127 = 61.4%**. Missing/stub code in a full repo is the
+  weak class (0-4/10 per repo): sibling implementations satisfy
+  the requirement textually. This is the honest real-world gap.
+- Scenario suite: dev 98/98, held-out **96/98**; scenario labels
+  are provisional, not frozen gold
+- Bench C01-C36: **36/36** with KG on
+- **90% and 95% targets: not reached** on fresh held-out
+  (86.7% snippet corpus, 61.4% full-repo GitHub). The 95% gate
+  needs a frozen set of 300+ cases, two reviewers and held-out
+  projects. Tuning happens on dev only; held-out is never
+  tuned on. MiniLM embeddings were tested on dev and rejected
+  for the default: slower locally, no clean exact win.
+
+## Test
+
+```bash
+python3 -m pip install pytest
+python3 -m pytest tests -q
+python3 main.py bench
+python3 main.py scenarios
+```
+
+On Windows use `py` instead of `python3`.

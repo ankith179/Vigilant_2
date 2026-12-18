@@ -1,0 +1,11 @@
+# Optional adapters only (adapters.py). Not needed to run Vigilant;
+# without these, vector search uses in-memory cosine and graph sync
+# falls back to the JSON document store + SQLite, both always kept.
+# Install only what you will actually run:
+#   pip install chromadb     # VIGILANT_VECTOR_DB=chroma
+#   pip install faiss-cpu    # VIGILANT_VECTOR_DB=faiss
+#   pip install neo4j        # NEO4J_URI/NEO4J_USER/NEO4J_PASSWORD,
+#                            # plus a running Neo4j server (bolt)
+chromadb
+faiss-cpu
+neo4j

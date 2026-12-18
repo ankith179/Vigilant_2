@@ -54,6 +54,22 @@ ROUND3_TEST_PROJECTS = ("bisect", "fractions", "plistlib", "quopri",
 # projects unused in rounds 1-3, test only, run once, no tuning.
 ROUND4_TEST_PROJECTS = ("argparse", "configparser", "csv", "decimal",
                         "glob", "random", "string", "tarfile")
+# Round 5 after 2026-12-17 dev tuning (dense 0.05, pick floor 0.0,
+# header weighting, identity): stdlib projects unused in rounds
+# 1-4, test only, run once, no tuning on it.
+ROUND5_TEST_PROJECTS = ("linecache", "mimetypes", "secrets",
+                        "shutil", "tokenize", "warnings")
+# Round 6 after 2026-12-17 header-weight tuning + paper-limitation
+# fixes: stdlib projects unused in rounds 1-5, test only, run once.
+ROUND6_TEST_PROJECTS = ("gzip", "bz2", "lzma", "hashlib", "hmac",
+                        "ipaddress", "codecs")
+# Round 7 (2026-12-17 late): new dev projects may be inspected and
+# tuned on; test projects are sealed until tuning freezes, then run
+# once. Neither set overlaps rounds 1-6 projects.
+ROUND7_DEV_PROJECTS = ("locale", "pickletools", "traceback", "queue",
+                       "cmd")
+ROUND7_TEST_PROJECTS = ("platform", "tempfile", "pathlib", "doctest",
+                        "ast", "dis", "optparse", "sysconfig")
 
 
 def _source_files():
@@ -69,6 +85,15 @@ def _source_files():
                  "pprint.py", "argparse.py", "configparser.py",
                  "csv.py", "decimal.py", "glob.py", "random.py",
                  "string.py", "tarfile.py",
+                 "linecache.py", "mimetypes.py", "secrets.py",
+                 "shutil.py", "tokenize.py", "warnings.py",
+                 "gzip.py", "bz2.py", "lzma.py", "hashlib.py",
+                 "hmac.py", "ipaddress.py", "codecs.py",
+                 "locale.py", "pickletools.py", "traceback.py",
+                 "queue.py", "cmd.py",
+                 "platform.py", "tempfile.py", "pathlib.py",
+                 "doctest.py", "ast.py", "dis.py", "optparse.py",
+                 "sysconfig.py",
                  os.path.join("urllib", "parse.py"),
                  os.path.join("json", "encoder.py"),
                  os.path.join("json", "decoder.py")):
@@ -92,14 +117,26 @@ def _functions(path):
     for node in found:
         doc = ast.get_docstring(node) or ""
         if len(doc.split()) >= 4 and not node.name.startswith("_"):
-            out.append((node.name, doc.split(".")[0].strip(),
-                        ast.get_source_segment(text, node) or ""))
+            # First sentence, but a dot inside a name (ASP.NET) or
+            # abbreviation is not a sentence end: require ". " plus
+            # a capital, or end of text. Splitting on every dot
+            # turned "ASP.NET ..." into the requirement "aSP".
+            first = doc.strip()
+            for index in range(len(first) - 2):
+                if first[index] == "." and first[index + 1] == " " \
+                        and first[index + 2].isupper():
+                    first = first[:index]
+                    break
+            first = " ".join(first.split()).rstrip(".")
+            if len(first.split()) >= 4:
+                out.append((node.name, first,
+                            ast.get_source_segment(text, node) or ""))
     return out
 
 
 def build_cases(limit=60, dev_projects=DEV_PROJECTS,
                 test_projects=TEST_PROJECTS, prefix="heldout",
-                origin="real-code-mined-v1"):
+                origin="real-code-mined-v1", scenarios=SCENARIOS):
     """Cases, scenario assigned by fixed cycle, split by project.
 
     The cycle starts at "supported", so every set contains supported
@@ -117,7 +154,7 @@ def build_cases(limit=60, dev_projects=DEV_PROJECTS,
     while len(cases) < limit and pool:
         project, split, name, doc, source = pool.pop(
             (index * 7) % len(pool))
-        scenario = SCENARIOS[index % len(SCENARIOS)]
+        scenario = scenarios[index % len(scenarios)]
         requirement = f"REQ-H{index + 1:02d} The system must {doc[0].lower()}{doc[1:]}"
         code = source
         test = (f"def test_{name}():\n"
@@ -165,6 +202,106 @@ def build_round4(limit=40):
                        prefix="round4", origin="real-code-mined-v4")
 
 
+def build_round5(limit=40):
+    """Round-5 test only: new stdlib projects, run once."""
+    return build_cases(limit=limit, dev_projects=(),
+                       test_projects=ROUND5_TEST_PROJECTS,
+                       prefix="round5", origin="real-code-mined-v5")
+
+
+def build_round6(limit=40):
+    """Round-6 test only: new stdlib projects, run once."""
+    return build_cases(limit=limit, dev_projects=(),
+                       test_projects=ROUND6_TEST_PROJECTS,
+                       prefix="round6", origin="real-code-mined-v6")
+
+
+def build_round7_dev(limit=50):
+    """Round-7 dev only: new stdlib projects, may tune on these."""
+    return build_cases(limit=limit, dev_projects=ROUND7_DEV_PROJECTS,
+                       test_projects=(), prefix="round7dev",
+                       origin="real-code-mined-v7-dev")
+
+
+def build_round7(limit=60):
+    """Round-7 test only: sealed projects, run once after freeze."""
+    return build_cases(limit=limit, dev_projects=(),
+                       test_projects=ROUND7_TEST_PROJECTS,
+                       prefix="round7", origin="real-code-mined-v7")
+
+
+# Harder dev diagnostic: requirement paraphrased with synonym swaps
+# and the symbol name removed, so lexical overlap with the gold
+# docstring/header drops. Same scenario protocol and labels, dev
+# projects only; never used to claim held-out accuracy.
+_PARAPHRASE = {"return": "give back", "print": "display",
+               "check": "validate", "create": "build",
+               "remove": "delete", "get": "fetch", "save": "store",
+               "format": "render", "parse": "read",
+               "calculate": "compute", "determine": "decide"}
+
+
+def build_hard(limit=40):
+    cases = build_cases(limit=limit, dev_projects=DEV_PROJECTS
+                        + FRESH_DEV_PROJECTS, test_projects=(),
+                        prefix="hard", origin="real-code-mined-hard")
+    for case in cases:
+        text = case["input_artifacts"]["requirement"]
+        for word, swap in _PARAPHRASE.items():
+            text = text.replace(f" {word} ", f" {swap} ")
+            text = text.replace(f" {word}s ", f" {swap} ")
+        case["input_artifacts"]["requirement"] = text
+    return cases
+
+
+# Extra harder dev diagnostic (paper protocol scenarios the main
+# cycle lacks): no-link/irrelevant, stale limit, conflicting clauses.
+# Dev projects only, labels by the same fixed protocol logic, never
+# used to claim held-out accuracy.
+EXTRA_PROTOCOL = {
+    "no-link": {"trace": "contradicted", "consistency": "contradicted",
+                "test_obligation": "contradicted",
+                "contract_authority": "supported"},
+    "stale-limit": {"trace": "supported",
+                    "consistency": "contradicted",
+                    "test_obligation": "supported",
+                    "contract_authority": "supported"},
+    "conflicting": {"trace": "unresolved",
+                    "consistency": "unresolved",
+                    "test_obligation": "unresolved",
+                    "contract_authority": "unresolved"},
+}
+
+
+def build_extra(limit=30):
+    # Supported base for every case: inheriting the main cycle's
+    # missing/stub/vague mutations made the extra labels wrong
+    # (oracle exact was 0.400), a label bug, not a system result.
+    cases = build_cases(limit=limit, dev_projects=DEV_PROJECTS
+                        + FRESH_DEV_PROJECTS, test_projects=(),
+                        prefix="extra", origin="real-code-mined-extra",
+                        scenarios=("supported",))
+    kinds = tuple(EXTRA_PROTOCOL)
+    for index, case in enumerate(cases):
+        kind = kinds[index % len(kinds)]
+        case["scenario"] = kind
+        case["provisional_decision"] = dict(EXTRA_PROTOCOL[kind])
+        art = case["input_artifacts"]
+        if kind == "no-link":
+            art["requirement"] = (f"REQ-X{index + 1:02d} The system must "
+                                  "launch the orbital telemetry uplink "
+                                  "and archive satellite imagery")
+            art["code"] = art["test"] = ""
+        elif kind == "stale-limit":
+            art["requirement"] += " within 5 seconds"
+            if art["code"]:
+                art["code"] += "\nLIMIT_SECONDS = 30\n"
+        else:
+            art["requirement"] += (" and must never do this and must "
+                                   "always do this")
+    return cases
+
+
 def _report(cases):
     from evaluation import format_ladder, run_ladder
     digest = hashlib.sha256(json.dumps(
@@ -204,6 +341,24 @@ def main():
         return
     if len(sys.argv) > 1 and sys.argv[1] == "round4":
         _report(build_round4())
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "round5":
+        _report(build_round5())
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "round6":
+        _report(build_round6())
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "round7dev":
+        _report(build_round7_dev())
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "round7":
+        _report(build_round7())
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "extra":
+        _report(build_extra())
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "hard":
+        _report(build_hard())
         return
     cases = build_cases()
     _report(cases)

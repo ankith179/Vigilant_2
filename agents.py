@@ -2,11 +2,9 @@ from graph import Graph
 import re
 
 from parser import called_names, mentions_req, split_clauses
-from retrieval import Search, balance_kinds, rerank
+from retrieval import balance_kinds, cached_search, rerank, words
 from config import settings
-from diagnostics import check_python
-from report import enrich
-from rules import criterion_symbols, decide
+from rules import criterion_symbols
 
 # 11 agents. Each is a named stage with one job and one place in the
 # flow. Routing is conditional: change impact runs only on changed
@@ -36,16 +34,19 @@ AGENTS = (
 )
 AGENT_NAMES = [name for name, _, _ in AGENTS]
 
-# KG reserved-slot merge, tuned on dev splits only (heldout-dev +
-# fresh-dev; pooled R@10 0.772 -> 0.854, complete@10 0.683 -> 0.829
-# vs KG off). The pre-expansion head is preserved verbatim for the
+# KG reserved-slot merge, tuned on dev splits only. 2026-12-17
+# late sweep on pooled dev n=172 (round1/fresh/hard/extra/round7
+# dev, test untouched): preserve 2/reserve 8/seeds 4 exact 135/172
+# vs 131/172 at 6/4/4; header weight kept at 2 (tied). The pre-expansion head is preserved verbatim for the
 # first KG_PRESERVE slots; counterparts of the top KG_SEEDS head
 # items may only enter the next KG_RESERVE slots, kind-balanced, so
 # expansion completes evidence without demoting head gold. Seeding
 # from deeper ranks flooded the slots with distractor counterparts.
-KG_PRESERVE = 6
-KG_RESERVE = 4
+KG_PRESERVE = 2
+KG_RESERVE = 8
 KG_SEEDS = 4
+PICK_PER_KIND = 3
+PICK_FLOOR = 0.0
 
 
 def call_graph(code_items, test_items):
@@ -137,10 +138,35 @@ def retrieve(requirement, code_items, test_items, graph=None, mode="rerank",
     items = code_items + test_items
     documents = {item.id: item.text for item in items}
     kinds = {item.id: item.kind for item in items}
-    search = Search([(item.id, item.text) for item in items])
+    search = cached_search([(item.id, item.text) for item in items])
     ranked = search.hybrid(requirement.text, limit=limit)
     if mode == "bm25":
         return balance_kinds(ranked, kinds)
+    # Symbol-name candidate generation: in a full repository the
+    # gold stub/test chunk is tiny and BM25 buries it under sibling
+    # docstrings, but its symbol name (dispatch_hook, test_merge_
+    # hooks) overlaps the requirement words. Add symbol-overlap
+    # candidates to the rerank pool; rerank still orders them.
+    req_words = set(words(requirement.text)) - {
+        "the", "system", "must", "test", "req"}
+    have = {doc_id for doc_id, _ in ranked}
+    top_score = max((score for _, score in ranked), default=0.0) or 1.0
+    extra = []
+    for item in items:
+        if item.id in have:
+            continue
+        symbol_words = set(words(item.name)) - {"test"}
+        if not symbol_words:
+            continue
+        hits = sum(1 for w in symbol_words
+                   if w in req_words or any(
+                       len(w) >= 4 and len(r) >= 4
+                       and (w in r or r in w) for r in req_words))
+        if hits and hits / len(symbol_words) >= 0.5:
+            extra.append((item.id,
+                          top_score * 0.5 * hits / len(symbol_words)))
+    if extra:
+        ranked = ranked + sorted(extra, key=lambda pair: -pair[1])[:50]
     if mode == "bm25+rerank":  # KG off: same rerank, no expansion
         return balance_kinds(
             rerank(requirement.text, ranked, documents, limit=limit),
@@ -166,15 +192,26 @@ def retrieve(requirement, code_items, test_items, graph=None, mode="rerank",
     return reserve_merge(base, counterparts, kinds)[:limit]
 
 
-def pick_evidence(ranked, code_items, test_items, per_kind=3, floor=0.3):
-    """Top few code/test chunks scoring at least floor * best score."""
+def pick_evidence(ranked, code_items, test_items, per_kind=None, floor=None):
+    """Top few code/test chunks scoring at least floor * best score.
+
+    Floor dev-tuned 2026-12-17 pooled dev n=51: rerank scores are
+    compressed, so floor 0.3 dropped gold test/stub chunks (exact
+    0.745); floor 0.0 keeps top picks and rules reject distractors
+    by identity (exact 0.882, 0.902 with header weighting).
+    """
+    per_kind = PICK_PER_KIND if per_kind is None else per_kind
+    floor = PICK_FLOOR if floor is None else floor
     if not ranked:
         return [], []
     best = max(score for _, score in ranked) or 1.0
     code_by_id = {item.id: item for item in code_items}
     test_by_id = {item.id: item for item in test_items}
     code, tests = [], []
-    for doc_id, score in ranked:
+    # Pick by score, not list order: KG reserve slots sit ahead of
+    # higher-scored tail evidence in the merged ranking, and order
+    # picking missed gold code sitting in that tail.
+    for doc_id, score in sorted(ranked, key=lambda pair: -pair[1]):
         if score < floor * best:
             continue
         if doc_id in code_by_id and len(code) < per_kind:
@@ -261,7 +298,7 @@ def structural_links(requirement, code_items, test_items, ranked=None,
     return edges
 
 
-def expand_picks(code, tests, graph, code_items, test_items, cap=6,
+def expand_picks(code, tests, graph, code_items, test_items, cap=10,
                  ranked=None, floor=0.3):
     """Add promoted KG neighbours of picks (test<->code counterparts).
 
@@ -273,7 +310,7 @@ def expand_picks(code, tests, graph, code_items, test_items, cap=6,
     allowed = None
     by_id = {i.id: i for i in code_items + test_items}
     have = {i.id for i in code + tests}
-    for item in list(code[:2] + tests[:2]):  # top picks only
+    for item in list(code + tests):  # every pick's counterpart
         linked = [e.target for e in graph.outgoing[item.id]
                   if e.status == "promoted"]
         linked += [e.source for e in graph.incoming[item.id]
@@ -330,56 +367,13 @@ def investigate(requirements, code_items, test_items, use_kg=True,
     if use_llm is None:
         use_llm = settings.llm_enabled
     graph = call_graph(code_items, test_items)
+    from workflow import run_requirement
     findings = []
     for req in requirements:
-        run = ["requirement", "code", "test", "retrieval", "graph",
-               "traceability", "consistency", "diagnostics"]
-        add_requirement(graph, req)
-        mode = "rerank" if use_kg else "bm25+rerank"
-        ranked = retrieve(req, code_items, test_items, graph, mode=mode)
-        code, tests = pick_evidence(ranked, code_items, test_items)
-        if use_kg:
-            code, tests = expand_picks(code, tests, graph,
-                                       code_items, test_items,
-                                       ranked=ranked)
-        for edge in structural_links(req, code, tests, ranked,
-                                     use_kg=use_kg):
-            graph.add(*edge)
-        finding = decide(req, code, tests, known_code=code_items,
-                         known_tests=test_items)
-        checks = []
-        for item in code:
-            lines = item.text.splitlines()
-            while lines and lines[0].startswith(("symbol ", "calls ")):
-                lines.pop(0)
-            checks += check_python(item.path or item.id,
-                                   "\n".join(lines))
-        if changed_ids:
-            run.append("change_impact")
-            finding.kg_path = graph.neighbours(changed_ids[0], hops=2)
-        run.append("evidence")
-        if use_llm and (finding.decision == "unresolved"
-                        or finding.abstained):
-            if llm_client is None:
-                from llm import OllamaClient
-                llm_client = OllamaClient()
-            by_id = {i.id: i for i in code_items + test_items}
-            ranked_items = [by_id[d] for d, _ in ranked[:6]
-                            if d in by_id]
-            verdict = llm_client.judge(req, code + tests or ranked_items)
-            finding.llm = verdict
-            if verdict["decision"] != "unresolved" \
-                    and verdict["confidence"] >= 0.8 \
-                    and verdict["evidence_ids"]:
-                finding.decision = verdict["decision"]
-                finding.axes = verdict["axes"]
-                finding.confidence = verdict["confidence"]
-                finding.abstained = False
-                finding.reason = "llm judge: " + verdict["reason"]
-        run.append("report")
-        enrich(finding, req, code, tests, graph, run)
-        finding.notification["diagnostics"] = checks
-        finding.notification["llm"] = finding.llm
+        finding, llm_client = run_requirement(
+            req, code_items, test_items, graph, use_kg=use_kg,
+            changed_ids=changed_ids, llm_client=llm_client,
+            use_llm=use_llm)
         findings.append(finding)
     if changed_ids:
         graph.mark_changed(changed_ids, commit)

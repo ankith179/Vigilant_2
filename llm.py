@@ -21,6 +21,36 @@ def _budget(text, limit):
     return text if len(text) <= limit else text[:limit] + "\n[truncated]"
 
 
+_TEMPLATE = (
+    "Judge requirement against evidence only. Reply JSON only: "
+    '{{"decision":"supported|contradicted|unresolved",'
+    '"axes":{{"trace":"...","consistency":"...",'
+    '"test_obligation":"...","contract_authority":"..."}},'
+    '"confidence":0.0,"evidence_ids":["id"],'
+    '"reason":"short"}}\nRequirement: {requirement}'
+    "\nEvidence: {evidence}")
+
+
+def build_prompt(requirement_text, evidence_json):
+    """Judge prompt via a LangChain PromptTemplate chain when
+    langchain-core is installed, else the identical plain format.
+    Same text either way; LangChain owns templating, not deciding.
+    """
+    try:
+        from langchain_core.prompts import PromptTemplate
+        from langchain_core.runnables import RunnableLambda
+        chain = PromptTemplate.from_template(_TEMPLATE) \
+            | RunnableLambda(lambda value: value.to_string())
+        return chain.invoke({"requirement": requirement_text,
+                             "evidence": evidence_json})
+    except ImportError:
+        # Plain fallback: substitute only the two placeholders;
+        # str.format would choke on the JSON braces in the template.
+        return (_TEMPLATE.replace("{{", "{").replace("}}", "}")
+                .replace("{requirement}", requirement_text)
+                .replace("{evidence}", evidence_json))
+
+
 class OllamaClient:
     """Small Ollama /api/generate client, temperature 0, JSON mode."""
 
@@ -66,15 +96,8 @@ class OllamaClient:
         if not evidence:
             fallback["reason"] = "no evidence for llm judge"
             return fallback
-        prompt = (
-            "Judge requirement against evidence only. Reply JSON only: "
-            '{"decision":"supported|contradicted|unresolved",'
-            '"axes":{"trace":"...","consistency":"...",'
-            '"test_obligation":"...","contract_authority":"..."},'
-            '"confidence":0.0,"evidence_ids":["id"],'
-            '"reason":"short"}\nRequirement: '
-            + _budget(requirement.text, 1000)
-            + "\nEvidence: " + json.dumps(evidence))
+        prompt = build_prompt(_budget(requirement.text, 1000),
+                              json.dumps(evidence))
         payload = {"model": self.model, "prompt": prompt, "stream": False,
                    "format": "json",
                    "options": {"temperature": 0, "seed": 0,

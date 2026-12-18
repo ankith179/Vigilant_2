@@ -24,9 +24,20 @@ SYNONYMS = {
     "create": ("make", "build"), "get": ("fetch", "retrieve"),
     "save": ("store", "record"), "store": ("save", "record"),
 }
-DENSE_WEIGHT = 0.2   # dev-tuned bonus weight, BM25 normalised to 1
+DENSE_WEIGHT = 0.05  # dev-tuned 2026-12-17 pooled dev n=51: exact
+# 0.824 at 0.05 vs 0.745 at 0.2, R@10 0.868 vs 0.843; test untouched
 HASH_DIM = 512
+CHAR_WEIGHT = 0.5  # char-trigram features in hash dense, dev-tuned
+BITERM_WEIGHT = 0.0  # TRIAD-style unordered word-pair features
+HEADER_WEIGHT = 2  # extra copies of symbol/docstring header tokens
+BM25_K1 = 1.2
+BM25_B = 0.75
+CLAUSE_WEIGHT = 1.0  # per-clause fusion bonus scale in search()
+# Rerank weights: incoming, symbol, substring, acronym, clause,
+# phrase, number, rare. Dev-tuned only; see README tuning note.
+RERANK_WEIGHTS = (2.0, 0.6, 0.5, 1.0, 0.5, 0.4, 0.5, 0.8)
 _model = None        # cached embedding model, or False if unavailable
+_feature_cache = {}  # feature -> (dim, sign), md5 is the hot spot
 
 
 def _stem(word):
@@ -57,10 +68,18 @@ def words(text):
     return [str(int(t)) if t.isdigit() else _stem(t) for t in tokens]
 
 
+def _clean_query(text):
+    """Requirement boilerplate is not evidence: the req-id token
+    matched test_mentions_req chunks and buried gold evidence."""
+    text = re.sub(r"\bREQ[-_ ]?[A-Za-z]*\d+\b", " ", text, flags=re.I)
+    text = re.sub(r"\bthe system must\b", " ", text, flags=re.I)
+    return text
+
+
 def _query_tokens(text):
     """Query tokens plus small generic synonym expansion."""
     out = []
-    for word in words(text):
+    for word in words(_clean_query(text)):
         out.append(word)
         out.extend(SYNONYMS.get(word, ()))
     return out
@@ -71,23 +90,53 @@ def _hash_vector(tokens):
     counts = Counter(tokens)
     for pair in zip(tokens, tokens[1:]):
         counts[" ".join(pair)] += 0.7
+    if CHAR_WEIGHT:
+        # Char trigrams: compound symbol names (formatweekheader)
+        # share substrings with requirement words (week, header)
+        # that whole-token hashing misses. Dev pooled exact
+        # 138 -> 140/172, Recall@10 up on 3 of 5 dev sets.
+        for token in tokens:
+            for index in range(max(0, len(token) - 2)):
+                counts["#" + token[index:index + 3]] += CHAR_WEIGHT
+    if BITERM_WEIGHT:
+        # Biterms (TRIAD): unordered co-occurring content-word pairs,
+        # order-free topical signal bigrams miss after paraphrase.
+        content = sorted({t for t in tokens if len(t) > 2})
+        for i, first in enumerate(content):
+            for second in content[i + 1:]:
+                counts[first + "~" + second] += BITERM_WEIGHT
     vector = {}
     for feature, count in counts.items():
-        digest = int(hashlib.md5(feature.encode()).hexdigest(), 16)
-        dim = digest % HASH_DIM
-        sign = 1.0 if digest >> 127 else -1.0
+        cached = _feature_cache.get(feature)
+        if cached is None:
+            digest = int(hashlib.md5(feature.encode()).hexdigest(), 16)
+            cached = (digest % HASH_DIM,
+                      1.0 if digest >> 127 else -1.0)
+            if len(_feature_cache) < 200000:
+                _feature_cache[feature] = cached
+        dim, sign = cached
         vector[dim] = vector.get(dim, 0.0) \
             + sign * (1 + math.log(count))
     norm = math.sqrt(sum(v * v for v in vector.values())) or 1.0
     return {dim: value / norm for dim, value in vector.items()}
 
 
+_embed_cache = {}
+
+
 def _embed(texts):
-    """Real embeddings when configured and importable, else None."""
+    """Real embeddings when configured and importable, else None.
+
+    Cached by exact text: query/clause embeddings repeat across
+    rungs and tuning runs, and re-encoding them dominated runtime.
+    """
     global _model
     name = os.environ.get("VIGILANT_EMBED_MODEL")
     if not name:
         return None
+    key = tuple(texts)
+    if key in _embed_cache:
+        return _embed_cache[key]
     try:
         if _model is None:
             from sentence_transformers import SentenceTransformer
@@ -95,11 +144,14 @@ def _embed(texts):
         if _model is False:
             return None
         rows = _model.encode(texts, normalize_embeddings=True)
-        return [{i: float(v) for i, v in enumerate(row) if v}
-                for row in rows]
+        vectors = [{i: float(v) for i, v in enumerate(row) if v}
+                   for row in rows]
     except Exception:
         _model = False
         return None
+    if len(_embed_cache) < 512:
+        _embed_cache[key] = vectors
+    return vectors
 
 
 def rrf(rankings, weights=None, k=60):
@@ -130,12 +182,45 @@ def balance_kinds(ranked, kinds, head=20):
     return out + [pair for pair in ranked if pair[0] not in seen]
 
 
+_search_cache = {}
+_token_cache = {}
+
+
+def cached_search(documents):
+    """Search for a corpus, cached: embedding a corpus per query made
+    real-embedding runs minutes-slow. Key is the exact document list,
+    so a changed corpus never reuses stale vectors. Max 2 corpora."""
+    key = tuple(documents)
+    if key not in _search_cache:
+        if len(_search_cache) >= 2:
+            _search_cache.clear()
+        _search_cache[key] = Search(documents)
+    return _search_cache[key]
+
+
 class Search:
     """Clause BM25 plus dense hash-embedding bonus over AST chunks."""
 
     def __init__(self, documents):
         self.documents = documents  # list of (id, text)
-        self.tokens = [words(text) for _, text in documents]
+        # Field weighting: symbol/docstring header tokens count twice.
+        # Dev-tuned 2026-12-17 pooled dev n=51: exact 0.882 -> 0.902,
+        # R@10 unchanged; intent lives in the header, body is noise.
+        self.tokens = []
+        for _, text in documents:
+            # Token cache: full-repo corpora differ by one mutated
+            # chunk per case; re-tokenising every chunk each time
+            # dominated real-world evaluation runtime.
+            key = (HEADER_WEIGHT, text)
+            cached = _token_cache.get(key)
+            if cached is None:
+                header = " ".join(
+                    line for line in text.splitlines()
+                    if line.startswith(("symbol ", "docstring ")))
+                cached = words(text) + words(header) * HEADER_WEIGHT
+                if len(_token_cache) < 20000:
+                    _token_cache[key] = cached
+            self.tokens.append(cached)
         self.average_len = (
             sum(len(t) for t in self.tokens) / len(self.tokens)
             if self.tokens else 0)
@@ -147,7 +232,7 @@ class Search:
         self.vectors = embedded or [_hash_vector(t) for t in self.tokens]
 
     def _scores(self, query):
-        query_words = words(query)
+        query_words = words(_clean_query(query))
         total = len(self.documents)
         scores = []
         for index, token_list in enumerate(self.tokens):
@@ -159,9 +244,9 @@ class Search:
                 idf = math.log(1 + (total - self.doc_freq[word] + 0.5)
                                / (self.doc_freq[word] + 0.5))
                 freq = counts[word]
-                norm = 1 - 0.75 + 0.75 * len(token_list) \
+                norm = 1 - BM25_B + BM25_B * len(token_list) \
                     / (self.average_len or 1)
-                score += idf * freq * 2.2 / (freq + 1.2 * norm)
+                score += idf * freq * (BM25_K1 + 1) / (freq + BM25_K1 * norm)
             scores.append((self.documents[index][0], score))
         return scores
 
@@ -181,7 +266,7 @@ class Search:
             for rank, (doc_id, score) in enumerate(clause_scores[:50], 1):
                 if score > 0:
                     fused[doc_id] = fused.get(doc_id, 0.0) \
-                        + top / (10 + rank)
+                        + CLAUSE_WEIGHT * top / (10 + rank)
         return sorted(fused.items(), key=lambda item: -item[1])[:limit]
 
     def dense(self, query, limit=20):
@@ -234,7 +319,7 @@ def rerank(query, ranked, documents, limit=10):
     """
     if not ranked:
         return []
-    query_tokens = words(query)
+    query_tokens = words(_clean_query(query))
     query_words = set(query_tokens)
     query_numbers = {w for w in query_words if w.isdigit()}
     clauses = [set(words(c)) for c in split_clauses(query)]
@@ -262,7 +347,7 @@ def rerank(query, ranked, documents, limit=10):
             1 for word in query_words if len(word) >= 3 and any(
                 word in symbol for symbol in symbol_words
                 if len(symbol) >= 3))
-        substring_hit = 0.5 * substring_hits / max(len(query_words), 1)
+        substring_hit = substring_hits / max(len(query_words), 1)
         acronym_hit = 1.0 if initials and initials in symbol_words else 0.0
         covered = 0
         for clause in clauses:
@@ -275,8 +360,10 @@ def rerank(query, ranked, documents, limit=10):
         number_hit = 1.0 if query_numbers and query_numbers & doc_set else 0.0
         rare_hit = sum(rare_weight[w] for w in query_words & doc_set) \
             / rare_total
-        new_score = (2.0 * score / top + 0.6 * symbol_hit + substring_hit
-                     + acronym_hit + 0.5 * clause_hit + 0.4 * phrase_hit
-                     + 0.5 * number_hit + 0.8 * rare_hit)
+        w = RERANK_WEIGHTS
+        new_score = (w[0] * score / top + w[1] * symbol_hit
+                     + w[2] * substring_hit + w[3] * acronym_hit
+                     + w[4] * clause_hit + w[5] * phrase_hit
+                     + w[6] * number_hit + w[7] * rare_hit)
         scored.append((doc_id, new_score))
     return sorted(scored, key=lambda item: -item[1])[:limit]

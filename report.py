@@ -10,6 +10,7 @@ Human levels, what the user is asked to do:
                       decides; Vigilant makes no claim
 Nothing here edits code. Suggested changes are previews only.
 """
+from documents import build_overview
 from models import Evidence
 
 
@@ -100,3 +101,11 @@ def enrich(finding, requirement, code_items, test_items, graph=None,
     finding.human_level = human_level(finding)
     finding.notification = notify(finding)
     return finding
+
+
+def project_overview(requirements, code_items, test_items, graph=None,
+                     project="project"):
+    """Non-relational project overview for report/app consumers:
+    entities, relations, layers, impact chains, ER diagrams."""
+    return build_overview(list(requirements) + list(code_items)
+                          + list(test_items), graph, project=project)

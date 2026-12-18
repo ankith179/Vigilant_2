@@ -13,3 +13,8 @@ dist/
 build/
 *.egg-info/
 .DS_Store
+vigilant-documents.json
+vigilant-vectors/
+*.cypher
+graph-out/
+vigilant-page.html

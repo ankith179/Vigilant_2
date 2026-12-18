@@ -10,8 +10,11 @@ from parser import chunk_python
 from rules import ABSTAIN_THRESHOLD, decide
 
 AXES = ("trace", "consistency", "test_obligation", "contract_authority")
-RUNGS = ("rules-only", "bm25", "bm25+rerank", "bm25+kg",
-         "bm25+kg+rerank", "oracle")  # bm25+rerank = KG off arm
+RUNGS = ("random", "filename", "rules-only", "bm25", "bm25+rerank",
+         "bm25+kg", "bm25+kg+rerank", "oracle")
+# random/filename are trivial baselines (benchmark comparability:
+# a method must beat chance and path-name matching, not just BM25).
+# bm25+rerank = KG off arm.
 
 
 def exact_match(predicted, expected):
@@ -225,7 +228,17 @@ def run_ladder(cases):
                                path="cases.jsonl", line=1)
         gold_ids = [item.id for item in gold_items]
         expected = case.get("provisional_decision") or {}
+        all_ids = [i.id for i in code_items + test_items]
+        seed = int(hashlib.sha256(case["id"].encode()).hexdigest(), 16)
+        shuffled = sorted(all_ids, key=lambda d: hashlib.sha256(
+            f"{seed}:{d}".encode()).hexdigest())
+        req_words = set(requirement.text.lower().split())
+        by_name = sorted(all_ids, key=lambda d: -len(
+            req_words & set(d.lower().replace("_", " ")
+                            .replace(":", " ").split())))
         ranked_by_rung = {
+            "random": [(d, 1.0) for d in shuffled[:50]],
+            "filename": [(d, 1.0) for d in by_name[:50]],
             "rules-only": [],
             "bm25": retrieve(requirement, code_items, test_items, graph, "bm25"),
             "bm25+rerank": retrieve(requirement, code_items, test_items,

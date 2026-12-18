@@ -3,6 +3,9 @@
 Only read commands run here (rev-parse, log, diff, status). Nothing
 is committed, checked out or fetched by Vigilant.
 """
+import json
+import os
+import re
 import subprocess
 
 
@@ -49,3 +52,51 @@ def detect_commit(repo, known_sha):
         return {"changed": False, "head": current, "files": []}
     return {"changed": True, "head": current, "previous": known_sha,
             "files": changed_files(repo, known_sha, current)}
+
+
+def _fnv1a(data):
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value ^= byte
+        value = (value * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return f"{value:016x}"
+
+
+def index(root, binary=None):
+    """Index .py files under root: path, hash, symbols, imports.
+
+    Uses the Rust indexer binary when given or found at
+    indexer/target/release/vigilant-indexer; otherwise the
+    identical Python scan. Rust only indexes, Python decides.
+    Hashes match between the two (FNV-1a), so change detection
+    works whichever ran.
+    """
+    binary = binary or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "indexer",
+        "target", "release", "vigilant-indexer")
+    if os.path.isfile(binary) and os.access(binary, os.X_OK):
+        done = subprocess.run([binary, str(root)], capture_output=True,
+                              text=True, timeout=60)
+        if done.returncode == 0:
+            return [json.loads(line) for line in done.stdout.splitlines()
+                    if line.strip()]
+    rows = []
+    skip = {".git", "__pycache__", ".venv", "node_modules", "target"}
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in skip)
+        for name in sorted(names):
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(folder, name)
+            with open(path, "rb") as handle:
+                data = handle.read()
+            text = data.decode("utf-8", "replace")
+            symbols = list(dict.fromkeys(re.findall(
+                r"^\s*(?:async\s+)?(?:def|class)\s+(\w+)", text, re.M)))
+            imports = list(dict.fromkeys(
+                re.findall(r"^\s*(?:import|from)\s+(\w+)", text, re.M)))
+            rows.append({
+                "path": os.path.relpath(path, root).replace(os.sep, "/"),
+                "hash": _fnv1a(data), "symbols": symbols,
+                "imports": imports, "lines": len(text.splitlines())})
+    return rows
