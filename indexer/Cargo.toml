@@ -1,0 +1,8 @@
+[package]
+name = "vigilant-indexer"
+version = "0.1.0"
+edition = "2021"
+
+# Std only, no dependencies: fast file walk, content hash and
+# symbol scan. Python remains the main language; this binary only
+# indexes, it never decides.
