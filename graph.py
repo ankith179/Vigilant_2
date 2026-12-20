@@ -18,13 +18,13 @@ from models import Edge, Node
 NODE_TYPES = {"Requirement", "Clause", "Symbol", "Test", "File",
               "Commit", "Diagnostic"}
 EDGE_TYPES = {"IMPLEMENTS", "VERIFIES", "CALLS", "DEPENDS_ON",
-              "MODIFIED_IN", "COVERS", "DERIVED_FROM", "CANDIDATE"}
+              "MODIFIED_IN", "COVERS", "DERIVED_FROM", "CANDIDATE", "CONTAINS"}
 PROVENANCE = {"deterministic", "heuristic", "llm"}
 ALIASES = {"implements": "IMPLEMENTS", "tests": "VERIFIES",
            "verifies": "VERIFIES", "calls": "CALLS", "covers": "COVERS",
            "depends_on": "DEPENDS_ON", "imports": "DEPENDS_ON",
            "modified_in": "MODIFIED_IN", "derived_from": "DERIVED_FROM",
-           "candidate": "CANDIDATE"}
+           "candidate": "CANDIDATE", "contains": "CONTAINS"}
 # Artifact.kind -> node type, for callers that pass parsed items.
 KIND_NODE = {"requirement": "Requirement", "clause": "Clause",
              "code": "Symbol", "symbol": "Symbol", "test": "Test",
@@ -49,19 +49,35 @@ def _infer_type(node_id):
 
 
 class Graph:
-    def __init__(self):
+    __slots__ = ("nodes", "edges", "outgoing", "incoming",
+                 "changed", "_edge_index", "compact_mode")
+
+    def __init__(self, compact=False):
+        # Compact mode (very-large memory ledger): adjacency only.
+        # No edge list, no dedupe index, no retained evidence
+        # strings. Duplicate edges, where a caller can create
+        # them, do not change expansion (best score wins, seen
+        # sets) or evidence picking (have set, first order kept).
+        self.compact_mode = compact
         self.nodes = {}
         self.edges = []
         self.outgoing = defaultdict(list)
         self.incoming = defaultdict(list)
         self.changed = set()  # symbol ids changed in current revision
+        self._edge_index = {}  # (source,target,kind,status) -> edge
 
     def add_node(self, node_id, node_type=None, name="", revision="working-tree",
                  **attrs):
+        node = self.nodes.get(node_id)
+        if node is not None and (node_type is None
+                                 or node.type != "Symbol"
+                                 or node_type == "Symbol"):
+            if node_type is not None and node_type not in NODE_TYPES:
+                raise ValueError(f"unknown node type {node_type!r}")
+            return node
         node_type = node_type or _infer_type(node_id)
         if node_type not in NODE_TYPES:
             raise ValueError(f"unknown node type {node_type!r}")
-        node = self.nodes.get(node_id)
         if node is None:
             node = Node(node_id, node_type, name or str(node_id), revision, attrs)
             self.nodes[node_id] = node
@@ -69,7 +85,27 @@ class Graph:
             node.type = node_type  # explicit type beats inference
         return node
 
-    def add_artifact(self, item):
+    def compact(self):
+        """Drop build-only indexes; adjacency keeps every edge.
+
+        Exact-preserving memory cut for very large repositories:
+        expansion and neighbour walks read outgoing/incoming only.
+        Callers that need graph.edges or dedupe-on-add must not
+        compact. Returns self for chaining.
+        """
+        self.edges = []
+        self._edge_index = {}
+        return self
+
+    def add_artifact(self, item, compact=False):
+        if compact:
+            # No per-node attrs dict and no DERIVED_FROM edge:
+            # neither affects expansion (DERIVED_FROM is skipped
+            # there) or evidence picking (file targets are not
+            # artifacts). Node id/type/name are unchanged.
+            return self.add_node(
+                item.id, KIND_NODE.get(item.kind), item.name,
+                getattr(item, "revision", "working-tree"))
         node = self.add_node(item.id, KIND_NODE.get(item.kind), item.name,
                              getattr(item, "revision", "working-tree"),
                              path=getattr(item, "path", ""),
@@ -83,6 +119,30 @@ class Graph:
     def add(self, source, target, kind, confidence=1.0, evidence="",
             status="promoted", provenance=None, revision="working-tree",
             source_type=None, target_type=None):
+        # Fast path (exact-preserving, large-repo ledger): canonical
+        # kind, default provenance/status/revision, both nodes known
+        # and no Requirement canonicalisation needed.
+        if kind in EDGE_TYPES and status == "promoted" \
+                and provenance is None and revision == "working-tree" \
+                and source in self.nodes and target in self.nodes \
+                and not (kind in ("IMPLEMENTS", "VERIFIES")
+                         and self.nodes[source].type == "Requirement"):
+            if not self.compact_mode:
+                edge = self._edge_index.get(
+                    (source, target, kind, status))
+                if edge is not None:
+                    if confidence > edge.confidence:
+                        edge.confidence = confidence
+                    return edge
+            edge = Edge(source, target, kind, confidence,
+                        "" if self.compact_mode else evidence,
+                        status, "deterministic", revision)
+            if not self.compact_mode:
+                self.edges.append(edge)
+                self._edge_index[(source, target, kind, status)] = edge
+            self.outgoing[source].append(edge)
+            self.incoming[target].append(edge)
+            return edge
         kind = ALIASES.get(str(kind).lower(), str(kind).upper())
         if kind not in EDGE_TYPES:
             raise ValueError(f"unknown edge type {kind!r}")
@@ -90,21 +150,36 @@ class Graph:
             provenance = "heuristic" if status == "candidate" else "deterministic"
         if provenance not in PROVENANCE:
             raise ValueError(f"unknown provenance {provenance!r}")
-        self.add_node(source, source_type, revision=revision)
-        self.add_node(target, target_type, revision=revision)
-        # Canonical direction: callers often write req->code IMPLEMENTS
-        # and req->test VERIFIES; store symbol/test as the actor.
-        if kind == "IMPLEMENTS" and self.nodes[source].type == "Requirement":
+        src_node = self.nodes.get(source)
+        if kind in ("IMPLEMENTS", "VERIFIES") and src_node is not None \
+                and src_node.type == "Requirement":
             source, target = target, source
-        if kind == "VERIFIES" and self.nodes[source].type == "Requirement":
-            source, target = target, source
-        for edge in self.outgoing[source]:  # dedupe, keep strongest
-            if (edge.target, edge.kind, edge.status) == (target, kind, status):
+            source_type, target_type = target_type, source_type
+        # Dedupe via index, keep strongest. Linear scan of outgoing
+        # made full-repo graph builds quadratic (file/test hubs).
+        if not self.compact_mode:
+            edge = self._edge_index.get((source, target, kind, status))
+            if edge is not None:
                 edge.confidence = max(edge.confidence, confidence)
                 return edge
-        edge = Edge(source, target, kind, confidence, evidence, status,
-                    provenance, revision)
-        self.edges.append(edge)
+        self.add_node(source, source_type, revision=revision)
+        self.add_node(target, target_type, revision=revision)
+        # Canonical direction for a not-yet-added Requirement source.
+        if kind in ("IMPLEMENTS", "VERIFIES") \
+                and self.nodes[source].type == "Requirement":
+            source, target = target, source
+            if not self.compact_mode:
+                edge = self._edge_index.get(
+                    (source, target, kind, status))
+                if edge is not None:
+                    edge.confidence = max(edge.confidence, confidence)
+                    return edge
+        edge = Edge(source, target, kind, confidence,
+                    "" if self.compact_mode else evidence,
+                    status, provenance, revision)
+        if not self.compact_mode:
+            self.edges.append(edge)
+            self._edge_index[(source, target, kind, status)] = edge
         self.outgoing[source].append(edge)
         self.incoming[target].append(edge)
         return edge
@@ -162,8 +237,8 @@ class Graph:
             node, depth = queue.popleft()
             if depth == hops:
                 continue
-            linked = [e.target for e in self.outgoing[node] if self._active(e)]
-            linked += [e.source for e in self.incoming[node] if self._active(e)]
+            linked = [e.target for e in self.outgoing.get(node, ()) if self._active(e)]
+            linked += [e.source for e in self.incoming.get(node, ()) if self._active(e)]
             for nxt in linked:
                 if nxt not in seen:
                     seen.add(nxt)
@@ -188,26 +263,33 @@ class Graph:
                 # Relevance edges only: file/commit/clause provenance
                 # hubs would connect everything and drown the ranking.
                 skip = {"DERIVED_FROM", "MODIFIED_IN", "CANDIDATE"}
-                edges = [(e.target, e.confidence) for e in self.outgoing[node]
+                edges = [(e.target, e.confidence) for e in self.outgoing.get(node, ())
                          if self._active(e) and e.kind not in skip]
-                edges += [(e.source, e.confidence) for e in self.incoming[node]
+                edges += [(e.source, e.confidence) for e in self.incoming.get(node, ())
                           if self._active(e) and e.kind not in skip]
                 edges = [(o, c) for o, c in edges
                          if self.nodes.get(o) is None
-                         or self.nodes[o].type in ("Symbol", "Test")]
+                         or self.nodes[o].type in ("Symbol", "Test", "File")]
                 for other, confidence in edges:
                     value = score * (decay ** hop) * confidence
                     if value > best.get(other, 0.0):
                         if other not in best:
-                            if added >= cap:
+                            is_file = (self.nodes.get(other) is not None
+                                       and self.nodes[other].type == "File")
+                            if not is_file and added >= cap:
                                 continue
-                            added += 1
+                            if not is_file:
+                                added += 1
                         best[other] = value
                         nxt[other] = max(nxt.get(other, 0.0), value)
             frontier = nxt
             if not frontier:
                 break
-        return sorted(best.items(), key=lambda item: -item[1])
+        return sorted(
+            ((k, v) for k, v in best.items()
+             if self.nodes.get(k) is None
+             or self.nodes[k].type != "File"),
+            key=lambda item: -item[1])
 
     def path(self, start, goal):
         """Shortest directed active path, used as evidence chain."""
@@ -216,7 +298,7 @@ class Graph:
             node, route = queue.popleft()
             if node == goal:
                 return route
-            for edge in self.outgoing[node]:
+            for edge in self.outgoing.get(node, ()):
                 if self._active(edge) and edge.target not in seen:
                     seen.add(edge.target)
                     queue.append((edge.target, route + [edge.target]))
