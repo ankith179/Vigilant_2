@@ -1906,8 +1906,15 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         """
         if re.search(r"no_?op", test.name):
             return True
-        if re.search(re.escape(symbol) + r"\([^)]*\)\s+is\s+None",
-                     test.text):
+        # Multiline/nested form (fresh dev2 22 Dec 2026, pyjwt
+        # redirect_request): assert (handler.redirect_request(
+        # mock.Mock(), ...) is None) proves the return-None
+        # override is the intended behaviour. The single-line
+        # pattern missed nested calls, so the sole asserted
+        # stub hijacked unrelated missing-code cases.
+        if re.search(re.escape(symbol)
+                     + r"\((?:[^()]|\([^()]*\))*\)\s+is\s+None",
+                     test.text, flags=re.S):
             return True
         if re.search(r"\.set\(\s*[\"']" + re.escape(symbol)
                      + r"[\"']", test.text):
@@ -2171,7 +2178,19 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                        axes("contradicted", "contradicted",
                             "contradicted", "supported"))
 
+    # Abstract/overload declarations are interface, not a stub
+    # implementation, when an executable copy of the same name
+    # exists in the corpus (fresh dev2 22 Dec 2026, pyjwt
+    # Algorithm.from_jwk/to_jwk hijacking missing-code cases
+    # for unrelated symbols). A sole abstract copy still
+    # counts: nothing implements it.
+    declaration_stub = is_stub(primary) and (
+        "@abstractmethod" in primary.text
+        or "@overload" in primary.text) and any(
+            i.name == primary.name and not is_stub(i)
+            for i in known_code)
     if "stub_primary" not in DISABLED_RULES and is_stub(primary) \
+            and not declaration_stub \
             and not intentional_override(primary) and (
             primary_asserted
             or requirement.id in primary.text
