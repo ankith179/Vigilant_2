@@ -42,6 +42,7 @@ ACTIONS = {
     "raise": ("accept", -1),
 }
 _criterion_cache = {}
+_qualified_cache = {}
 _stub_cache = {}
 ABSTAIN_THRESHOLD = 0.55
 # Minimum requirement-content coverage in the primary code chunk
@@ -287,7 +288,7 @@ def _test_source(item):
     # missing symbols on dev dateutil.
     return "\n".join(
         line for line in item.text.splitlines()
-        if not re.match(r"(symbol|docstring|calls|imports|alias|constants|requires) ", line))
+        if not re.match(r"(symbol|docstring|calls|imports|alias|constants|requires|methods|bases|attributes) ", line))
 
 
 def _local_names(tree):
@@ -561,6 +562,256 @@ def _criterion_symbols(item):
     only for a test named exactly test_<builtin> (test_str).
     """
     return _identity_candidates(item)
+
+
+def _qualified_leaf_ok(item, leaf):
+    exact_test = item.name == f"test_{leaf}"
+    return bool(leaf) and leaf != item.name and len(leaf) > 2 \
+        and (exact_test or not leaf.startswith("_")) \
+        and (exact_test or leaf not in _ASSERT_SKIP) \
+        and (exact_test or leaf.lower() not in _IDENTITY_STOP) \
+        and (exact_test or not leaf.endswith(("Error", "Exception")))
+
+
+def qualified_asserted_symbols(item, include_mock=True):
+    """Qualified asserted symbols, qualifier kept.
+
+    criterion_symbols returns leaf names only, so a duplicate
+    leaf in another module could borrow the test obligation
+    (billing.compute_invoice proving other.compute_invoice).
+    This companion keeps the chain for module/class matching:
+    assertion calls/references (mod.func, Service.method),
+    mock string targets (patch("pkg.mod.func"),
+    patch.object(mod, "func"), monkeypatch.setattr targets).
+    Locals, self/cls, stdlib roots and ordinary methods on a
+    local object (result.strip) never count. Cached per chunk.
+    """
+    cache_key = (id(item), include_mock)
+    cached = _qualified_cache.get(cache_key)
+    if cached is not None and cached[0] is item.text \
+            and cached[1] == item.name:
+        return list(cached[2])
+    result = _qualified_asserted_symbols(item, include_mock)
+    if len(_qualified_cache) < 20000:
+        _qualified_cache[cache_key] = (item.text, item.name,
+                                       tuple(result))
+    return result
+
+
+def _qualified_asserted_symbols(item, include_mock=True):
+    source = _test_source(item)
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, MemoryError, RecursionError):
+        return []
+    locals_ = _local_names(tree) - {item.name}
+    imported, stdlib_roots = set(), set()
+    import_alias = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                bound = a.asname or a.name.split(".")[0]
+                imported.add(bound)
+                if a.asname:
+                    # import pkg.billing as bill: bill.compute is
+                    # pkg.billing.compute, not a sibling qualifier.
+                    import_alias[bound] = a.name
+                if a.name.split(".")[0] in sys.stdlib_module_names:
+                    stdlib_roots.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            imported |= {a.asname or a.name for a in node.names}
+            if node.module:
+                imported.add(node.module.split(".")[0])
+                for a in node.names:
+                    if a.asname:
+                        # from pkg import billing as bill.
+                        import_alias[a.asname] = \
+                            f"{node.module}.{a.name}"
+                if node.module.split(".")[0] \
+                        in sys.stdlib_module_names:
+                    stdlib_roots |= {a.asname or a.name
+                                     for a in node.names}
+                    stdlib_roots.add(node.module.split(".")[0])
+    for line in item.text.splitlines():
+        if line.startswith("imports "):
+            for token in line.split()[1:]:
+                imported.add(token.split(".")[0])
+                imported.add(token.rsplit(".", 1)[-1])
+                if token.split(".")[0] in sys.stdlib_module_names:
+                    stdlib_roots.add(token.split(".")[0])
+                    stdlib_roots.add(token.rsplit(".", 1)[-1])
+    for alias, target in re.findall(
+            r"(?m)^alias (\w+) = ([\w.]+)", item.text):
+        # Import-as alias rides on the chunk (import billing as
+        # bill); the import statement itself is outside the test
+        # chunk source.
+        import_alias.setdefault(alias, target)
+        imported.add(alias)
+    found = []
+
+    def add(chain):
+        if not chain or "." not in chain or chain in found:
+            return
+        parts = chain.split(".")
+        if not all(re.fullmatch(r"[A-Za-z_]\w*", p) for p in parts):
+            return
+        if parts[0] in stdlib_roots \
+                or parts[0] in sys.stdlib_module_names:
+            return
+        if _qualified_leaf_ok(item, parts[-1]):
+            found.append(chain)
+
+    def chain_of(node, plain=False):
+        parts = []
+        while isinstance(node, ast.Attribute):
+            parts.append(node.attr)
+            node = node.value
+        if not parts or not isinstance(node, ast.Name):
+            return None
+        root, leaf = node.id, parts[0]
+        if root in ("self", "cls") or root in stdlib_roots:
+            return None
+        if root in locals_ and root not in imported \
+                and not root[:1].isupper():
+            return None  # method/property on a local object
+        if "_" in leaf:
+            pass
+        elif root not in imported and not root[:1].isupper():
+            return None
+        root = import_alias.get(root, root)
+        return ".".join([root] + list(reversed(parts)))
+
+    for root in _assertion_subtrees(tree):
+        for node in ast.walk(root):
+            if isinstance(node, ast.Call) \
+                    and isinstance(node.func, ast.Attribute):
+                add(chain_of(node.func))
+            elif isinstance(node, ast.Attribute) \
+                    and isinstance(node.ctx, ast.Load):
+                add(chain_of(node, plain=True))
+    if not include_mock:
+        return found
+    # Mock/string targets name a symbol whose existence is
+    # identity evidence, but mocking replaces the implementation:
+    # it is not a criterion test of that symbol's behaviour and
+    # must not satisfy its test obligation (burned gunicorn
+    # missing-test ledger: mock.patch('gunicorn.sock.create_
+    # sockets') and mock.patch('gunicorn.http.get_parser')
+    # remained after criterion tests were removed and were
+    # counted as asserting the gold). item_tested therefore
+    # asks for include_mock=False.
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        func = node.func
+        called = func.id if isinstance(func, ast.Name) else (
+            func.attr if isinstance(func, ast.Attribute) else "")
+        first = node.args[0]
+        text = first.value if isinstance(first, ast.Constant) \
+            and isinstance(first.value, str) else None
+        if called == "patch" and text and "." in text:
+            add(text)
+        elif called == "setattr" and text and "." in text:
+            add(text)
+        elif called in ("object", "setattr") \
+                and len(node.args) >= 2:
+            second = node.args[1]
+            name = second.value if isinstance(
+                second, ast.Constant) \
+                and isinstance(second.value, str) else None
+            if not name or "." in name:
+                continue
+            # patch.object(mod, "func") / monkeypatch.setattr(
+            # mod, "func", value): qualifier is the target chain.
+            target = chain_of(first) if isinstance(
+                first, ast.Attribute) else (
+                first.id if isinstance(first, ast.Name) else None)
+            if target and target not in ("self", "cls") \
+                    and target.split(".")[0] not in stdlib_roots:
+                add(f"{target}.{name}")
+    return found
+
+
+def qualified_matches_item(qualified, item):
+    """True when a qualified asserted name resolves to this chunk.
+
+    Leaf must match, and the qualifier must name this chunk's
+    module stem, its class/qualified id suffix, or a parent
+    package of that module. billing.compute_invoice therefore
+    matches billing.py and pkg/billing.py, never other.py.
+    """
+    if "." not in qualified:
+        return qualified == item.name
+    qualifier, leaf = qualified.rsplit(".", 1)
+    if leaf != item.name:
+        return False
+    suffix = item.id.split(":", 1)[-1]
+    if suffix == qualified or suffix.endswith("." + qualified):
+        return True
+    parts = qualifier.split(".")
+    if parts[-1] == _stem(item.path):
+        return True
+    # Package re-export: click.echo defined in click/utils.py.
+    if parts[-1] in re.split(r"[/\\]", item.path or ""):
+        return True
+    # Class-qualified: Service.method in any module, id suffix
+    # carries the class chain (Service.method / Outer.Service.m).
+    if parts[-1][:1].isupper() and (
+            suffix == f"{parts[-1]}.{leaf}"
+            or suffix.endswith(f".{parts[-1]}.{leaf}")):
+        return True
+    return False
+
+
+def qualified_absence(candidates, known_code, alias_target=None):
+    """Qualified target absent while a same-leaf sibling exists.
+
+    Import-chain identity only: candidates are qualified names a
+    criterion test asserts (billing.compute_invoice), or alias /
+    import terminals resolving to one. Alias chains and re-exports
+    resolve first, so billing.compute re-exported from impl.py is
+    present. Ambiguous multi-target aliases, stdlib targets, star
+    imports (filtered by caller) and a class qualifier with base
+    classes (inherited method may live on the base) fail open.
+    Returns (target, sibling_copies) or None. A leaf with no copy
+    at all is ordinary deletion, handled elsewhere, not here:
+    this guard exists so a sibling copy cannot mask absence.
+    """
+    for candidate in candidates:
+        if "." not in candidate:
+            continue
+        terminals = resolve_alias(candidate, alias_target)
+        if len(terminals) != 1:
+            continue
+        target = next(iter(terminals))
+        if "." not in target or _external(target):
+            continue
+        leaf = target.rsplit(".", 1)[-1]
+        copies = [i for i in known_code if i.name == leaf]
+        if not copies:
+            continue
+        if any(qualified_matches_item(target, i) for i in copies):
+            continue
+        qualifier = target.rsplit(".", 1)[0].rsplit(".", 1)[-1]
+        if qualifier[:1].isupper():
+            classes = [i for i in known_code
+                       if i.name == qualifier]
+            if any(re.search(r"(?m)^bases\s+(?!object\s*$).+",
+                             i.text)
+                   or re.search(r"(?m)^class\s+"
+                                + re.escape(qualifier)
+                                + r"\s*\((?!\s*object\s*\))"
+                                r"[^)]+\)", i.text)
+                   for i in classes):
+                continue  # inherited method: fail open
+        return target, copies
+    return None
+
+
+def _exact_token(name, text):
+    """1 when the requirement names the symbol token-for-token."""
+    return 1 if re.search(r"\b" + re.escape(name) + r"\b",
+                          text) else 0
 
 
 def symbol_match(symbol, req_words):
@@ -935,6 +1186,7 @@ def _longest_phrase(a, b):
 
 
 _definition_cache = {}
+_qualifier_cache = {}
 _function_def_cache = {}
 
 
@@ -981,14 +1233,26 @@ def definition_table(known_code, known_tests):
         by_name.setdefault(item.name, []).append(item)
         if _is_function_definition(item):
             executable.setdefault(item.name, []).append(item)
-    asserted_by, test_named = {}, {}
+    asserted_by, test_named, qualified_by = {}, {}, {}
+    duplicate_leaves = {name for name, copies in by_name.items()
+                        if len(copies) > 1}
     for test in known_tests:
-        for symbol in criterion_symbols(test):
+        symbols = criterion_symbols(test)
+        for symbol in symbols:
             asserted_by.setdefault(symbol, []).append(test)
+        # Qualifier only changes the verdict for duplicate leaves
+        # or mock/string targets (leaf absent from assertions);
+        # parsing every test again per case is too slow in a
+        # full repo and changes nothing for a unique leaf.
+        if duplicate_leaves & set(symbols) or "patch" in test.text \
+                or "setattr" in test.text:
+            for qualified in qualified_asserted_symbols(test):
+                qualified_by.setdefault(qualified, []).append(test)
         if test.name.startswith("test_"):
             test_named.setdefault(test.name[5:], []).append(test)
     table = {"by_name": by_name, "executable": executable,
-             "asserted_by": asserted_by, "test_named": test_named}
+             "asserted_by": asserted_by, "test_named": test_named,
+             "qualified_asserted_by": qualified_by}
     if len(_definition_cache) >= 2:
         _definition_cache.clear()
     _definition_cache[key] = table
@@ -1096,6 +1360,46 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                    or t.rsplit(".", 1)[-1] in known_test_names
                    for t in resolve_alias(symbol, alias_target))
 
+    def item_tested(item, table):
+        """Criterion test obligation for this exact chunk.
+
+        A qualified assertion (billing.compute_invoice) proves
+        only the matching module/class copy; a duplicate leaf in
+        another module must not borrow it. Bare assertions and
+        mock/string qualified targets resolving here count.
+        """
+        for qualified, tests_for in table.get(
+                "qualified_asserted_by", {}).items():
+            if qualified_matches_item(qualified, item) and any(
+                    qualified in qualified_asserted_symbols(
+                        test, include_mock="mock_obligation" in DISABLED_RULES)
+                    for test in tests_for):
+                return True
+        sole_executable = table["executable"].get(item.name, [])
+        for symbol, tests_for in table["asserted_by"].items():
+            if not resolves_to(symbol, item.name):
+                continue
+            if len(sole_executable) == 1 \
+                    and sole_executable[0] is item:
+                # Re-export qualifier (tz.gettz defined in
+                # zoneinfo/__init__.py): no other executable
+                # copy can borrow or lose the obligation.
+                return True
+            for test in tests_for:
+                qualified = [q for q in
+                             qualified_asserted_symbols(
+                                 test, include_mock="mock_obligation" in DISABLED_RULES)
+                             if q.rsplit(".", 1)[-1] == symbol]
+                if not qualified:
+                    return True
+                if any(qualified_matches_item(q, item)
+                       for q in qualified):
+                    return True
+                if re.search(r"(?<![\w.])" + re.escape(symbol)
+                             + r"\s*\(", test.text):
+                    return True  # bare call beside qualified use
+        return False
+
     asserted_names = {s for _, s in asserted}
     _name_counts = {}
     for _item in known_code:
@@ -1201,8 +1505,13 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
     primary = max(real_code, key=code_score) if real_code else None
     top_test = asserted[0][0] if asserted else None
     if asserted:
+        top_symbol = asserted[0][1]
+        for qualified in qualified_asserted_symbols(asserted[0][0]):
+            if qualified.rsplit(".", 1)[-1] == top_symbol:
+                top_symbol = qualified  # qualifier resolves copy
+                break
         state_holder[0] = identity_state(
-            asserted[0][1], asserted[0][0], known_code, alias_target)
+            top_symbol, asserted[0][0], known_code, alias_target)
     elif primary is not None:
         state_holder[0] = identity_state(
             primary.name, None, known_code, alias_target)
@@ -1235,6 +1544,77 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                 "another module; linked symbol not found in scope",
                 1.9, axes("contradicted", "contradicted",
                           "contradicted", "supported"))
+
+    if "qualified_absence" not in DISABLED_RULES and asserted:
+        # Import-chain qualified absence (Claude next fix, dev
+        # only): a criterion test asserts billing.compute_invoice
+        # (directly, via import-as alias, alias assignment, or a
+        # from-import recorded on the test), the requirement names
+        # compute_invoice, only other.compute_invoice exists, and
+        # the billing module/class itself is in the corpus. The
+        # sibling copy must not mask the missing qualified target.
+        # Mock/string targets excluded (patch-where-used is not
+        # definition identity); star imports fail open; qualifier
+        # absent from corpus fails open (external package).
+        _qkey = (len(known_code),
+                 id(known_code[0]) if known_code else 0,
+                 id(known_code[-1]) if known_code else 0)
+        _qualifiers_present = _qualifier_cache.get(_qkey)
+        if _qualifiers_present is None:
+            _qualifiers_present = set()
+            for _i in known_code:
+                _qualifiers_present.add(_stem(_i.path))
+                _qualifiers_present.update(
+                    re.split(r"[/\\]", _i.path or ""))
+                _qualifiers_present.add(_i.name)
+            if len(_qualifier_cache) >= 2:
+                _qualifier_cache.clear()
+            _qualifier_cache[_qkey] = _qualifiers_present
+        for _test, _symbol in asserted:
+            if not symbol_relevant(_symbol):
+                continue
+            if "_" not in _symbol and \
+                    _test.name != f"test_{_symbol}":
+                continue
+            _imports = " ".join(
+                line[8:] for line in _test.text.splitlines()
+                if line.startswith("imports "))
+            if ".*" in _imports or _imports.strip() == "*":
+                continue
+            if re.search(r"getattr|importlib|__getattr__|"
+                         r"__import__|globals\(\)|locals\(\)",
+                         _test.text):
+                continue  # dynamic identity: fail open
+            _candidates = [
+                q for q in qualified_asserted_symbols(
+                    _test, include_mock=False)
+                if q.rsplit(".", 1)[-1] == _symbol]
+            _candidates += [
+                t for t in resolve_alias(_symbol, alias_target)
+                if "." in t
+                and symbol_relevant(t.rsplit(".", 1)[-1])]
+            _candidates += [
+                tok for tok in _imports.split()
+                if tok.rsplit(".", 1)[-1] == _symbol
+                and "." in tok]
+            _candidates = [
+                c for c in dict.fromkeys(_candidates)
+                if c.rsplit(".", 1)[0].rsplit(".", 1)[-1]
+                in _qualifiers_present
+                or c.rsplit(".", 1)[0].split(".")[0]
+                in _qualifiers_present]
+            _absent = qualified_absence(
+                _candidates, known_code, alias_target)
+            if _absent:
+                _target, _copies = _absent
+                state_holder[0] = "SIBLING"
+                return finding(
+                    "contradicted",
+                    f"qualified symbol {_target} not found; only "
+                    f"a same-name sibling in "
+                    f"{_copies[0].path} exists",
+                    1.9, axes("contradicted", "contradicted",
+                              "contradicted", "supported"))
 
     primary_coverage = (
         len(req_words & _item_content(primary)) / max(len(req_words), 1)
@@ -1278,7 +1658,14 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
             if len(req_seq) >= 3:
                 exact = []
                 for item in known_code:
-                    if not _is_function_definition(item):
+                    # Intentional override hook (starlette
+                    # on_receive): empty body is the extension
+                    # point, so it is an executable definition
+                    # for exact-docstring identity even though
+                    # is_stub excludes it generally.
+                    if not _is_function_definition(item) and not (
+                            is_stub(item)
+                            and intentional_override(item)):
                         continue
                     doc = _docstring_text(item)
                     if not doc:
@@ -1294,18 +1681,82 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                                       symbol_match(item.name,
                                                    req_words),
                                       item))
-                exact.sort(key=lambda row: (-row[0], -row[1]))
+                # Exact-token tie break: identical sibling
+                # docstrings tie on score/match; the symbol the
+                # requirement names token-for-token is identity,
+                # a substring sibling (strip in strip_iter) is not.
+                exact.sort(key=lambda row: (
+                    -row[0],
+                    -_exact_token(row[2].name, requirement.text),
+                    -row[1]))
                 clear = None
                 if exact:
                     score, match, item = exact[0]
                     second = exact[1] if len(exact) > 1 else None
+                    token = _exact_token(item.name, requirement.text)
                     if score >= 0.7 and (second is None
                                          or score - second[0] >= 0.02
-                                         or match > second[1]):
+                                         or match > second[1]
+                                         or token > _exact_token(
+                                             second[2].name,
+                                             requirement.text)):
                         clear = exact[0]
                 result = (exact, clear)
         _exact_def_cache.append(result)
         return result
+
+    def exact_margin_raw():
+        """Confidence raw from exact-definition margin.
+
+        Decision unchanged; a clear exact definition with a
+        wide margin over the runner-up is more confident than
+        a near tie. Raw stays in [1.6, 2.0], so abstention
+        behaviour is unchanged.
+        """
+        exact, clear = exact_definition()
+        if clear is None:
+            return 2.0
+        second = exact[1][0] if len(exact) > 1 else 0.0
+        return 1.6 + min(max(clear[0] - second, 0.0), 0.4)
+
+    def exact_presence_guard(exclude=None, picked_only=False):
+        """One presence-first guard for exact-docstring identity.
+
+        An asserted, relevant, executable exact-docstring
+        definition other than ``exclude`` is present identity:
+        an exact sibling must not decide missing-test over it,
+        and dangling scans fail open when any exact definition
+        implements the requirement. ``picked_only`` restricts
+        asserted evidence to retrieved tests (very-large corpus
+        guard); otherwise all asserted symbols count. Distinctive
+        means snake_case or a test named exactly for the symbol.
+        """
+        exact, _clear = exact_definition()
+        if exclude is None:
+            return bool(exact)
+        table = definition_table(known_code, known_tests)
+        exact_names = {row[2].name for row in exact}
+        if picked_only:
+            pairs = list(asserted)
+            test_names = {t.name for t, _s in pairs}
+        else:
+            pairs = [(t, symbol) for symbol, tests_for
+                     in table["asserted_by"].items()
+                     for t in tests_for]
+            test_names = {t.name for t, _s in pairs}
+        for test, symbol in pairs:
+            if symbol == exclude or symbol not in exact_names:
+                continue
+            if "_" not in symbol and \
+                    f"test_{symbol}" not in test_names:
+                continue
+            if not (symbol_relevant(symbol)
+                    or f"test_{symbol}" in test_names):
+                continue
+            if any(item_tested(copy, table) for copy in
+                   table["executable"].get(symbol, [])):
+                return True
+        return False
 
     def exact_blocks(symbol):
         _exact, clear = exact_definition()
@@ -1368,9 +1819,12 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                     and symbol_relevant(symbol) \
                     and not identity_exists(symbol):
                 return None  # named missing symbol decides later
-        tested = any(
-            resolves_to(symbol, item.name)
-            for symbol in table["asserted_by"])
+        if exact_presence_guard(item.name, picked_only=True):
+            # Presence first: asserted executable gold exists;
+            # exact sibling is not missing-test (dev requests
+            # add_dict_to_cookiejar vs cookiejar_from_dict).
+            return None
+        tested = item_tested(item, table)
         state_holder[0] = "SAME"
         return finding(
             "supported" if tested else "contradicted",
@@ -1379,7 +1833,7 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
             f"requirement; criterion test "
             + ("asserts it" if tested
                else "does not assert it"),
-            2.0, axes("supported", "supported",
+            exact_margin_raw(), axes("supported", "supported",
                       "supported" if tested
                       else "contradicted", "supported"))
 
@@ -1394,6 +1848,66 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         and _code_rule(primary)[0] == limit
         and any(resolves_to(sym, primary.name)
                 for _, sym in asserted))
+
+    def intentional_noop_test(test, symbol):
+        """Test proves a hook default is meant to do nothing.
+
+        Burned ledger 2026-12-21 (gunicorn/uvicorn): config
+        hook defaults post_request/nworkers_changed and protocol
+        callback eof_received are intentional no-op extension
+        points. Their tests either replace the hook with a
+        custom callable (c.set("post_request", custom), then
+        assert the custom result) or assert the no-op itself
+        (test_eof_received_is_a_no_op, assert call is None).
+        That is correct behaviour, not a stub implementation,
+        and it hijacked 7/8 gunicorn missing-code cases as
+        contradicted. Diagnostic on dev+burned limit-40 repos:
+        gold contradicted stub best candidate 51/51 had neither
+        form; every hook hijack best candidate had one. Exclude
+        only this test-symbol pair; another test asserting real
+        behaviour for the same symbol still counts.
+        """
+        if re.search(r"no_?op", test.name):
+            return True
+        if re.search(re.escape(symbol) + r"\([^)]*\)\s+is\s+None",
+                     test.text):
+            return True
+        if re.search(r"\.set\(\s*[\"']" + re.escape(symbol)
+                     + r"[\"']", test.text):
+            return True
+        return bool(re.search(r"\." + re.escape(symbol)
+                              + r"\s*=(?!=)", test.text))
+
+    def intentional_override(item):
+        """Empty body is the documented extension point itself.
+
+        Burned starlette ledger 2026-12-21: on_receive carries
+        docstring "Override to handle an incoming websocket
+        message" and an empty body by design; subclasses supply
+        the behaviour. Judging it a stub made a supported case
+        contradicted. Gate is narrow: the docstring itself must
+        declare override/hook/extension-point semantics and the
+        requirement words must come from that docstring, so a
+        stub whose docstring promises real behaviour (slugify
+        style, no override wording) still counts as a stub.
+        """
+        if "override_hook" in DISABLED_RULES:
+            return False
+        match = re.search(r"^docstring (.+)$", item.text,
+                          flags=re.M)
+        if not match:
+            return False
+        doc = match.group(1).strip().lower()
+        if not re.match(r"(override|hook|callback|extension "
+                        r"point|subclasses? (should|must|can) "
+                        r"(override|implement))", doc):
+            return False
+        doc_words = set(words(doc))
+        content = {w for w in req_words
+                   if w != "req" and not any(c.isdigit()
+                                             for c in w)}
+        return bool(content) and len(
+            content & doc_words) / len(content) >= 0.8
 
     def _stub_candidate_uncached():
         if "stub_candidate" in DISABLED_RULES:
@@ -1441,10 +1955,13 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                 / max(len(req_words), 1)
             for symbol in symbols:
                 if len(symbol) <= 2 or symbol.startswith("_") \
-                        or symbol == primary.name:
+                        or symbol == primary.name \
+                        or intentional_noop_test(test, symbol):
                     continue
                 copies = by_name.get(symbol, [])
-                if not copies or not all(is_stub(c) for c in copies):
+                if not copies or not all(is_stub(c) for c in copies) \
+                        or all(intentional_override(c)
+                               for c in copies):
                     continue
                 # Very-large dev ledger (pytest): generic stub
                 # name func (22 copies, all stubs) hijacked 5
@@ -1605,7 +2122,8 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                        axes("contradicted", "contradicted",
                             "contradicted", "supported"))
 
-    if "stub_primary" not in DISABLED_RULES and is_stub(primary) and (
+    if "stub_primary" not in DISABLED_RULES and is_stub(primary) \
+            and not intentional_override(primary) and (
             primary_asserted
             or requirement.id in primary.text
             or exact_symbol(primary)):
@@ -1861,6 +2379,7 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         for item in known_code:
             by_name.setdefault(item.name, []).append(item)
         stubs = [i for i in known_code if is_stub(i)
+                 and not intentional_override(i)
                  and not (i.name.startswith("__")
                           and i.name.endswith("__"))
                  and i.name != primary.name
@@ -1871,7 +2390,8 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         test_overlap = {}
         for test in list(test_items) + list(known_tests):
             named = [s for s in criterion_symbols(test)
-                     if s in stub_names]
+                     if s in stub_names
+                     and not intentional_noop_test(test, s)]
             if not named:
                 continue
             overlap = len(req_words & _item_content(test)) \
@@ -1975,6 +2495,757 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                       "contradicted", "supported"))
 
 
+    def dangling_reference_identity():
+        if "dangling_reference" in DISABLED_RULES:
+            return None
+        """Absent symbol still called through an attribute.
+
+        Burned ledger 2026-12-21 (sanic register_futures/head):
+        the definition was removed but corpus code still calls
+        self.register_futures(...) and tests still decorate
+        with @app.head(...), while a sibling (register, get/post
+        route decorators) satisfied the requirement text and no
+        criterion test asserted the gold symbol. A dangling
+        attribute reference is identity evidence a sibling
+        cannot mask: the requirement names the symbol (its
+        words contiguous, register futures, or the single word
+        capitalised, HEAD), no definition exists in the corpus,
+        and no exact-docstring definition implements the
+        requirement. Diagnostic on dev-large (386) + burned4
+        (118): this gate fired only on the two burned
+        missing-code errors and one already-correct missing
+        case (boltons pdb_on_exception via post_mortem), never
+        on supported/missing-test/contradicted cases; vague
+        requirements return before this scan. CamelCase class
+        names (CookieJar) are excluded by the snake_case
+        candidate form, and an exact-docstring definition
+        present fails open (presence first).
+        """
+        if structural_exact or len(known_code) < 50:
+            return None
+        if exact_presence_guard():
+            return None
+
+        def attribute_present(cand):
+            """Inheritance/dynamic attribute presence, fail open.
+
+            False-fire audit 2026-12-21: dev-large + burned4
+            dangling fires were 3, all true missing-code, none
+            false. But an attribute can be present with no def
+            chunk: assigned on the caller/receiver class chain
+            (self.x = handler, Class.x = ..., class x =
+            factory()), bound by alias/setattr/__dict__/globals
+            there, synthesised by __getattr__/__getattribute__/
+            __init_subclass__ on the caller class or an
+            ancestor, inherited from a base outside the corpus,
+            or provided by an explicitly constructed external
+            receiver. Presence is scoped to that class chain:
+            an unrelated self.head = head in a Request class
+            does not provide Routes.head, and a class chunk
+            methods list is not presence (the mutation corpus
+            keeps the list after removing the method chunk).
+            Ancestors inside the corpus with no dynamic marker
+            keep absence statically closed (sanic Blueprint
+            extends in-corpus BaseSanic; register_futures
+            still fires). Benign external bases (object,
+            Generic, Protocol, ABC, Exception, Enum) do not
+            synthesise arbitrary attributes.
+            """
+            esc = re.escape(cand)
+            classes = {}
+            for item in known_code:
+                # Class chunks carry methods/bases/attributes,
+                # never a def line for their own name; an empty
+                # class chunk is header only, still a class.
+                if item.id.split(":", 1)[-1].rsplit(".", 1)[-1] \
+                        == item.name and not re.search(
+                            r"(?m)^\s*(?:async\s+)?def\s+"
+                            + re.escape(item.name) + r"\s*\(",
+                            item.text):
+                    classes.setdefault(item.name, []).append(item)
+            benign = {"object", "Generic", "Protocol", "ABC",
+                      "ABCMeta", "Exception", "BaseException",
+                      "Enum", "IntEnum", "StrEnum", "TypedDict",
+                      "NamedTuple"}
+            dynamic = ("__getattr__", "__getattribute__",
+                       "__init_subclass__")
+
+            def bases_of(chunk):
+                m = re.search(r"(?m)^bases\s+([^\n]*)",
+                              chunk.text)
+                # Generic[config_type, ctx_type]: subscript
+                # parameters are not base classes.
+                if not m:
+                    return []
+                cleaned = re.sub(r"\[[^\]]*\]", " ", m.group(1))
+                return [b for b in re.findall(
+                    r"[A-Za-z_]\w*", cleaned)
+                    if b not in benign]
+
+            def ancestors(name, seen=None):
+                seen = set() if seen is None else seen
+                for chunk in classes.get(name, []):
+                    for base in bases_of(chunk):
+                        if base not in seen:
+                            seen.add(base)
+                            ancestors(base, seen)
+                return seen
+
+            def class_open(name, seen=None):
+                """Dynamic/external presence on this class chain."""
+                seen = set() if seen is None else seen
+                if name in seen:
+                    return False
+                seen.add(name)
+                for item in known_code:
+                    suffix = item.id.split(":", 1)[-1]
+                    parts = suffix.split(".")
+                    if len(parts) >= 2 and parts[-2] == name \
+                            and parts[-1] in dynamic:
+                        return True
+                for chunk in classes.get(name, []):
+                    m = re.search(
+                        r"(?m)^attributes\s+([^\n]*)", chunk.text)
+                    if m and cand in m.group(1).split():
+                        return True
+                    for base in bases_of(chunk):
+                        if base not in classes:
+                            return True  # external base
+                        if class_open(base, seen):
+                            return True
+                return False
+
+            callers = [i for i in known_code + known_tests
+                       if f".{cand}(" in i.text]
+            caller_classes, receiver_classes = set(), set()
+            if primary is not None:
+                _parts = primary.id.split(":", 1)[-1].split(".")
+                if len(_parts) >= 2:
+                    # Sibling primary class (Routes.get for a
+                    # missing Routes.head decorator): its class
+                    # attribute bindings are presence there.
+                    caller_classes.add(_parts[-2])
+            for item in callers:
+                parts = item.id.split(":", 1)[-1].split(".")
+                if len(parts) >= 2:
+                    caller_classes.add(parts[-2])
+                for receiver in re.findall(
+                        r"([A-Za-z_]\w*)\." + esc + r"\s*\(",
+                        item.text):
+                    if receiver in ("self", "cls"):
+                        continue
+                    m = re.search(
+                        r"\b" + re.escape(receiver)
+                        + r"\s*=\s*([A-Za-z_]\w*)\s*\(",
+                        item.text)
+                    if m:
+                        if m.group(1) not in classes:
+                            return True  # external receiver type
+                        receiver_classes.add(m.group(1))
+            relevant = set(caller_classes) | receiver_classes
+            for name in list(relevant):
+                relevant |= ancestors(name)
+            # Descendants: assignment in a subclass __init__
+            # provides the attribute on subclass instances.
+            for name in classes:
+                if relevant & ancestors(name):
+                    relevant.add(name)
+            if any(class_open(name) for name in
+                   caller_classes | receiver_classes):
+                return True
+            caller_paths = {i.path for i in callers}
+            # Alias binding in a caller module is presence.
+            if any(re.search(r"(?m)^alias\s+" + esc + r"\s*=",
+                             item.text)
+                   for item in known_code
+                   if item.path in caller_paths):
+                return True
+            for item in known_code:
+                parts = item.id.split(":", 1)[-1].split(".")
+                enclosing = parts[-2] if len(parts) >= 2 else None
+                # Module attribute binding: receiver is the
+                # module itself (blueprints.register_futures).
+                m = re.search(r"(?m)^attributes\s+([^\n]*)",
+                              item.text)
+                if m and cand in m.group(1).split() and (
+                        item.name in relevant
+                        or any(f"{_stem(item.path)}.{cand}("
+                               in c.text for c in callers)):
+                    return True
+                for receiver in re.findall(
+                        r"([A-Za-z_]\w*)\." + esc
+                        + r"\s*(?::[^=\n]+)?=(?!=)", item.text):
+                    if receiver in ("self", "cls"):
+                        if enclosing in relevant:
+                            return True
+                    elif receiver in relevant:
+                        return True
+                for target in re.findall(
+                        r"setattr\s*\(\s*([A-Za-z_]\w*)\s*,"
+                        r"\s*['\"]" + esc + r"['\"]", item.text):
+                    if target in ("self", "cls"):
+                        if enclosing in relevant:
+                            return True
+                    elif target in relevant:
+                        return True
+                if re.search(
+                        r"(?:__dict__|globals\(\)|locals\(\)"
+                        r"|vars\([^)]*\))\s*\[\s*['\"]"
+                        + esc + r"['\"]\s*\]\s*=", item.text) \
+                        and (enclosing in relevant
+                             or item.path in caller_paths):
+                    return True
+            for item in callers:
+                # Module-level __getattr__ in the caller module
+                # synthesises module attributes dynamically.
+                if any(i.name == "__getattr__"
+                       and i.path == item.path
+                       and "." not in i.id.split(":", 1)[1]
+                       for i in known_code):
+                    return True
+            return False
+
+        _scan = {}
+
+        def _dangling_scan():
+            """One-pass corpus sets for dangling candidates.
+
+            Per-candidate regex scans over every chunk made
+            burned4 time out; sets are built once per decide
+            call, only when a candidate reaches this scan.
+            """
+            if _scan:
+                return _scan
+            code_text = "\n".join(i.text for i in known_code)
+            test_text = "\n".join(i.text for i in known_tests)
+            text = code_text + "\n" + test_text
+            bound = set()
+            for line in text.splitlines():
+                if line.startswith("imports "):
+                    bound |= {t.rsplit(".", 1)[-1]
+                              for t in line.split()[1:]}
+                elif line.startswith(("attributes ",
+                                      "constants ")):
+                    bound |= set(re.findall(r"[A-Za-z_]\w*",
+                                            line))
+            for targets in re.findall(
+                    r"(?m)^\s*([A-Za-z_][\w,\s]*?)"
+                    r"(?::[^=\n]+)?=(?!=)", text):
+                bound |= {t.strip() for t in targets.split(",")}
+            for sig in re.findall(r"def\s+\w+\s*\(([^)]*)\)",
+                                  text, re.S):
+                for param in sig.split(","):
+                    bound.add(param.strip().lstrip("*").split(
+                        "=")[0].split(":")[0].strip())
+            for params in re.findall(r"lambda\s*([^:]*):", text):
+                for param in params.split(","):
+                    bound.add(param.strip().lstrip("*").split(
+                        "=")[0].strip())
+            for targets in re.findall(
+                    r"\bfor\s+([\w,\s]+?)\s+in\b", text):
+                bound |= {t.strip() for t in targets.split(",")}
+            bound |= set(re.findall(r"\bas\s+([A-Za-z_]\w*)",
+                                    text))
+            for names in re.findall(
+                    r"\b(?:global|nonlocal)\s+([^#\n]+)", text):
+                bound |= set(re.findall(r"[A-Za-z_]\w*", names))
+            for names in re.findall(
+                    r"(?m)^\s*(?:from\s+[\w.]+\s+)?import\s+"
+                    r"([^#\n]+)", text):
+                bound |= set(re.findall(r"[A-Za-z_]\w*", names))
+            bound |= set(re.findall(
+                r"(?:globals|locals|vars)\s*\([^)]*\)"
+                r"\s*\[\s*['\"]([A-Za-z_]\w*)['\"]\s*\]\s*=",
+                text))
+            bound |= set(re.findall(
+                r"setattr\s*\([^)]*['\"]([A-Za-z_]\w*)['\"]",
+                text))
+            import_refs = {}
+            for item in known_code + known_tests:
+                for line in item.text.splitlines():
+                    if line.startswith("imports "):
+                        for token in line.split()[1:]:
+                            import_refs.setdefault(
+                                token.rsplit(".", 1)[-1],
+                                set()).add((token, item.path))
+            export_paths = {}
+            for item in known_code:
+                for line in item.text.splitlines():
+                    if line.startswith("exports "):
+                        for token in line.split()[1:]:
+                            export_paths.setdefault(
+                                token, set()).add(item.path)
+            patch_refs = {}
+            for mod, leaf in re.findall(
+                    r"(?:patch|setattr)\s*\(\s*['\"]([\w.]+)"
+                    r"\.([a-z_][a-z0-9_]*)['\"]", text):
+                patch_refs.setdefault(leaf, set()).add(mod)
+            patch_object_refs = {}
+            for item in known_code + known_tests:
+                if "patch.object" not in item.text and \
+                        "monkeypatch." not in item.text:
+                    continue
+                imported = set()
+                for line in item.text.splitlines():
+                    if line.startswith("imports "):
+                        imported |= set(line.split()[1:])
+                for m in re.finditer(
+                        r"(?:patch\.object|monkeypatch\."
+                        r"(?:setattr|delattr))\s*\(\s*"
+                        r"([A-Za-z_][\w.]*)\s*,\s*['\"]"
+                        r"([a-z_][a-z0-9_]*)['\"]", item.text):
+                    # create=True / raising=False tolerate a
+                    # missing attribute: not dangling evidence.
+                    tail = item.text[m.end():m.end() + 160]
+                    if re.search(r"create\s*=\s*True|raising"
+                                 r"\s*=\s*False", tail):
+                        continue
+                    patch_object_refs.setdefault(
+                        m.group(2), set()).add(
+                        (m.group(1), frozenset(imported)))
+            _scan.update(
+                patch_object_refs=patch_object_refs,
+                patch_refs=patch_refs,
+                export_paths=export_paths,
+                import_refs=import_refs,
+                bare_calls=set(re.findall(
+                    r"(?<![\w.])([a-z_][a-z0-9_]*)\s*\(", text)),
+                attr_code=set(re.findall(
+                    r"\.([a-z_][a-z0-9_]*)\s*\(", code_text)),
+                attr_test=set(re.findall(
+                    r"\.([a-z_][a-z0-9_]*)\s*\(", test_text)),
+                bound=bound,
+                getattr_paths={i.path for i in known_code
+                               if i.name == "__getattr__"
+                               and "." not in
+                               i.id.split(":", 1)[1]},
+                receiver_classes={})
+            for receiver, cls in re.findall(
+                    r"\b([A-Za-z_]\w*)\s*=\s*([A-Z]\w*)\s*\(",
+                    text):
+                _scan["receiver_classes"].setdefault(
+                    receiver, set()).add(cls)
+            return _scan
+
+        def bare_present(cand, callers):
+            """Binding/dynamic presence for a bare-name call.
+
+            Extension diagnostic 2026-12-21 (dev-large 386 +
+            burned4 118, snake candidates only): a free bare
+            call (default_user_agent() inside its sibling
+            caller, definition removed) fired only on 1
+            missing-code case and no supported/missing-test/
+            contradicted case; parameter/local/imported bare
+            calls (object_type, max_len, range_string) are
+            bound, not dangling. Fail open on any binding of
+            the name anywhere in the corpus (import, parameter,
+            assignment, for/with/except/lambda/global binding,
+            attributes/constants line), star import or module
+            __getattr__ in a caller module, or dynamic
+            globals/setattr binding. A keyword argument named
+            like the candidate is not a binding. An alias
+            target naming the candidate is another dangling
+            reference, not presence.
+            """
+            scan = _dangling_scan()
+            if cand in scan["bound"]:
+                return True
+            for item in callers:
+                if ".*" in item.text or re.search(
+                        r"import\s+\*", item.text):
+                    return True  # star import may bind it
+                if re.search(r"\bexec\s*\(", item.text):
+                    return True
+                if item.path in scan["getattr_paths"]:
+                    return True
+            return False
+
+        def test_receiver_known(cand):
+            """Test attribute call receiver is in-corpus identity.
+
+            Extension diagnostic 2026-12-21: an attribute call
+            only in tests (@cli.result_callback(), definition
+            removed) fired only on 1 dev-large missing-code
+            case, no other scenario. An unknown fixture
+            receiver could be an external library object, so
+            accept only self/cls, a module-stem receiver, a
+            receiver assigned an in-corpus class, or a sibling
+            primary inside a class (the removed method's class
+            is the receiver's class).
+            """
+            esc = re.escape(cand)
+            stems = {_stem(i.path) for i in known_code}
+            classes = {i.name for i in known_code
+                       if i.name[:1].isupper()}
+            if primary is not None:
+                parts = primary.id.split(":", 1)[-1].split(".")
+                if len(parts) >= 2 and parts[-2] in classes:
+                    return True
+            scan = _dangling_scan()
+            for item in known_tests:
+                if f".{cand}(" not in item.text:
+                    continue
+                for receiver in re.findall(
+                        r"([A-Za-z_]\w*)\." + esc + r"\s*\(",
+                        item.text):
+                    if receiver in ("self", "cls") \
+                            or receiver in stems:
+                        return True
+                    if scan["receiver_classes"].get(
+                            receiver, set()) & classes:
+                        return True
+            return False
+
+        def dangling_import(cand):
+            """Internal from-import of an absent symbol.
+
+            Diagnostic 2026-12-21 (dev-large 386 + burned4
+            118): a from-import naming a requirement candidate
+            fired only on vague cases (requirement names the
+            symbol itself, handled earlier) and one
+            contradicted case (functools.total_ordering
+            re-exported by boltons.funcutils). So accept only
+            a statically closed internal import: relative
+            import, or absolute module path matching a corpus
+            file and not stdlib, whose source module has no
+            definition, alias, assignment, star import,
+            module __getattr__ or dynamic binding of the
+            candidate. External/unknown modules fail open.
+            """
+            esc = re.escape(cand)
+            code_paths = {i.path for i in known_code}
+            for token, importer in _dangling_scan()[
+                    "import_refs"].get(cand, ()):
+                source_paths = set()
+                if token.startswith("."):
+                    level = len(token) - len(token.lstrip("."))
+                    parts = token[level:].split(".")
+                    module = parts[:-1]
+                    base = importer.split("/")[:-1]
+                    if level > 1:
+                        base = base[:-(level - 1)] \
+                            if level - 1 <= len(base) else []
+                    prefix = "/".join(base + module)
+                    source_paths = {
+                        (prefix + ".py") if prefix else "",
+                        (prefix + "/__init__.py").lstrip("/")}
+                else:
+                    parts = token.split(".")
+                    module = parts[:-1]
+                    if not module or module[0] in \
+                            sys.stdlib_module_names:
+                        continue
+                    suffix = "/".join(module)
+                    source_paths = {
+                        p for p in code_paths
+                        if p == suffix + ".py"
+                        or p.endswith("/" + suffix + ".py")
+                        or p == suffix + "/__init__.py"
+                        or p.endswith("/" + suffix
+                                      + "/__init__.py")}
+                source = [i for i in known_code
+                          if i.path in source_paths]
+                if not source:
+                    continue
+                present = False
+                for item in source:
+                    if item.name in (cand, "__getattr__") and \
+                            "." not in item.id.split(":", 1)[1]:
+                        present = True
+                    if re.search(r"(?m)^alias\s+" + esc + r"\s*=",
+                                 item.text) or re.search(
+                            r"(?m)^(?:attributes|constants)\b.*\b"
+                            + esc + r"\b", item.text) or re.search(
+                            r"(?m)^imports\b.*(?:\.\*(?=\s|$)|\b"
+                            + esc + r"\b)", item.text) or re.search(
+                            r"(?m)^\s*" + esc
+                            + r"\s*(?::[^=\n]+)?=(?!=)",
+                            item.text) or re.search(
+                            r"\bexec\s*\(|setattr\s*\([^)]*['\"]"
+                            + esc + r"['\"]|(?:globals|locals|vars)"
+                            r"\s*\([^)]*\)\s*\[\s*['\"]" + esc
+                            + r"['\"]\s*\]\s*=", item.text):
+                        present = True
+                if not present:
+                    return True
+            return False
+
+        def dangling_export(cand):
+            """__all__ export with no binding in its module.
+
+            Next class 2026-12-21 (dev/burned only): definition
+            removed while the module __all__ still lists the
+            symbol and a sibling satisfies the requirement text.
+            Accept only a statically closed module: no
+            definition, alias, import, assignment, attributes/
+            constants binding, star import, module __getattr__
+            or dynamic binding of the candidate in the exporting
+            module. Any of those fails open (re-export/dynamic
+            presence). Candidate already excluded when a
+            definition exists anywhere in the corpus.
+            """
+            esc = re.escape(cand)
+            for path in _dangling_scan()["export_paths"].get(
+                    cand, ()):
+                present = False
+                for other in known_code:
+                    if other.path != path:
+                        continue
+                    if other.name in (cand, "__getattr__") and \
+                            "." not in other.id.split(":", 1)[1]:
+                        present = True
+                    if re.search(r"(?m)^alias\s+" + esc + r"\s*=",
+                                 other.text) or re.search(
+                            r"(?m)^(?:attributes|constants)\b.*\b"
+                            + esc + r"\b", other.text) or re.search(
+                            r"(?m)^imports\b.*(?:\.\*(?=\s|$)|\b"
+                            + esc + r"\b)", other.text) or re.search(
+                            r"(?m)^\s*" + esc
+                            + r"\s*(?::[^=\n]+)?=(?!=)",
+                            other.text) or re.search(
+                            r"\bexec\s*\(|setattr\s*\([^)]*['\"]"
+                            + esc + r"['\"]|(?:globals|locals|vars)"
+                            r"\s*\([^)]*\)\s*\[\s*['\"]" + esc
+                            + r"['\"]\s*\]\s*=", other.text):
+                        present = True
+                if not present:
+                    return True
+            return False
+
+        def dangling_patch(cand):
+            """Mock patch string target in a closed module.
+
+            Next class 2026-12-21 (dev/burned only): definition
+            removed while a test still patches it by dotted
+            string (patch("pkg.billing.compute_invoice") or
+            monkeypatch.setattr("pkg.billing.compute_invoice",
+            ...)) and a sibling satisfies the requirement text.
+            Diagnostic on dev-large (386) + burned4 (118):
+            this signal fired on no case in any scenario, so
+            no false-fire class there. Accept only a module
+            path matching a corpus file, not stdlib, whose
+            source module is statically closed (no definition,
+            alias, import, assignment, attributes/constants
+            binding, star import, module __getattr__ or dynamic
+            binding). External, unknown and class-qualified
+            targets fail open.
+            """
+            esc = re.escape(cand)
+            code_paths = {i.path for i in known_code}
+            for mod in _dangling_scan()["patch_refs"].get(
+                    cand, ()):
+                if mod.split(".")[0] in sys.stdlib_module_names:
+                    continue
+                suffix = "/".join(mod.split("."))
+                source = [i for i in known_code
+                          if i.path == suffix + ".py"
+                          or i.path.endswith("/" + suffix + ".py")
+                          or i.path == suffix + "/__init__.py"
+                          or i.path.endswith(
+                              "/" + suffix + "/__init__.py")]
+                if not source:
+                    continue
+                present = False
+                for other in source:
+                    if other.name in (cand, "__getattr__") and \
+                            "." not in other.id.split(":", 1)[1]:
+                        present = True
+                    if re.search(r"(?m)^alias\s+" + esc + r"\s*=",
+                                 other.text) or re.search(
+                            r"(?m)^(?:attributes|constants)\b.*\b"
+                            + esc + r"\b", other.text) or re.search(
+                            r"(?m)^imports\b.*(?:\.\*(?=\s|$)|\b"
+                            + esc + r"\b)", other.text) or re.search(
+                            r"(?m)^\s*" + esc
+                            + r"\s*(?::[^=\n]+)?=(?!=)",
+                            other.text) or re.search(
+                            r"\bexec\s*\(|setattr\s*\([^)]*['\"]"
+                            + esc + r"['\"]|(?:globals|locals|vars)"
+                            r"\s*\([^)]*\)\s*\[\s*['\"]" + esc
+                            + r"['\"]\s*\]\s*=", other.text):
+                        present = True
+                if not present:
+                    return True
+            return False
+
+        def dangling_patch_object(cand):
+            """Object-form patch string target in closed module.
+
+            Next class 2026-12-21 (dev/burned only): definition
+            removed while a test still patches it by object
+            form (patch.object(billing, "compute_invoice"),
+            monkeypatch.setattr(billing, "compute_invoice",
+            fake) or monkeypatch.delattr(...)) and a sibling
+            satisfies the requirement text. Diagnostic on
+            dev-large (386) + burned4 (118): this signal fired
+            only on 1 vague case (handled earlier), never on
+            supported/missing-test/contradicted/missing-code;
+            bare-reference had a supported false fire and was
+            not implemented. Accept only a module receiver
+            imported in the calling chunk whose path/stem
+            matches a corpus file, is not stdlib, and whose
+            source module is statically closed (no definition,
+            alias, import, assignment, attributes/constants
+            binding, star import, module __getattr__ or
+            dynamic binding). Unknown, class and instance
+            receivers fail open; create=True / raising=False
+            refs are excluded in the scan.
+            """
+            esc = re.escape(cand)
+            for receiver, imported in _dangling_scan()[
+                    "patch_object_refs"].get(cand, ()):
+                parts = receiver.split(".")
+                if parts[0] in sys.stdlib_module_names:
+                    continue
+                if len(parts) > 1:
+                    suffix = "/".join(parts)
+                    source = [i for i in known_code
+                              if i.path == suffix + ".py"
+                              or i.path.endswith(
+                                  "/" + suffix + ".py")
+                              or i.path == suffix + "/__init__.py"
+                              or i.path.endswith(
+                                  "/" + suffix + "/__init__.py")]
+                    imported_ok = any(
+                        t == parts[0]
+                        or t.startswith(parts[0] + ".")
+                        or t.lstrip(".").startswith(
+                            parts[0] + ".")
+                        for t in imported)
+                else:
+                    source = [i for i in known_code
+                              if _stem(i.path) == receiver]
+                    imported_ok = any(
+                        t == receiver
+                        or t.endswith("." + receiver)
+                        for t in imported)
+                if not source or not imported_ok:
+                    continue
+                present = False
+                for other in source:
+                    if other.name in (cand, "__getattr__") and \
+                            "." not in other.id.split(":", 1)[1]:
+                        present = True
+                    if re.search(r"(?m)^alias\s+" + esc + r"\s*=",
+                                 other.text) or re.search(
+                            r"(?m)^(?:attributes|constants)\b.*\b"
+                            + esc + r"\b", other.text) or re.search(
+                            r"(?m)^imports\b.*(?:\.\*(?=\s|$)|\b"
+                            + esc + r"\b)", other.text) or re.search(
+                            r"(?m)^\s*" + esc
+                            + r"\s*(?::[^=\n]+)?=(?!=)",
+                            other.text) or re.search(
+                            r"\bexec\s*\(|setattr\s*\([^)]*['\"]"
+                            + esc + r"['\"]|(?:globals|locals|vars)"
+                            r"\s*\([^)]*\)\s*\[\s*['\"]" + esc
+                            + r"['\"]\s*\]\s*=", other.text):
+                        present = True
+                if not present:
+                    return True
+            return False
+
+        raw = [w.lower() for w in
+               re.findall(r"[A-Za-z]+", requirement.text)]
+        # Natural docstrings insert articles/prepositions inside
+        # a symbol name ("compute the invoice total" for
+        # compute_invoice_total), so exact contiguous n-grams
+        # never generate the candidate. Also scan the sequence
+        # with stopwords removed; a candidate still needs a
+        # dangling reference and every presence guard below, so
+        # widening generation alone cannot fire.
+        _stop = {"the", "a", "an", "of", "for", "to", "in",
+                 "on", "with", "from", "by", "at", "into",
+                 "over", "under", "per", "via"}
+        _seqs = [raw, [w for w in raw if w not in _stop]]
+        candidates = []
+        for size in (4, 3, 2):
+            _cands = []
+            for _seq in _seqs:
+                for i in range(len(_seq) - size + 1):
+                    _c = "_".join(_seq[i:i + size])
+                    if _c not in _cands:
+                        _cands.append(_c)
+            for cand in _cands:
+                if cand in known_names or cand in known_test_names \
+                        or identity_exists(cand):
+                    continue
+                scan = _dangling_scan()
+                # Necessary-condition prefilter: every dangling
+                # form below needs a reference in one of these
+                # indexes, so skip the expensive per-candidate
+                # module scans when none exists.
+                if not (cand in scan["import_refs"]
+                        or cand in scan["export_paths"]
+                        or cand in scan["patch_refs"]
+                        or cand in scan["patch_object_refs"]
+                        or cand in scan["attr_code"]
+                        or cand in scan["attr_test"]
+                        or cand in scan["bare_calls"]):
+                    continue
+                if "dangling_import" not in DISABLED_RULES \
+                        and dangling_import(cand):
+                    candidates.append(cand)
+                    continue
+                if "dangling_export" not in DISABLED_RULES \
+                        and dangling_export(cand):
+                    candidates.append(cand)
+                    continue
+                if "dangling_patch" not in DISABLED_RULES \
+                        and dangling_patch(cand):
+                    candidates.append(cand)
+                    continue
+                if "dangling_patch_object" not in \
+                        DISABLED_RULES \
+                        and dangling_patch_object(cand):
+                    candidates.append(cand)
+                    continue
+                attr_code = cand in scan["attr_code"]
+                attr_test = "dangling_test_attr" not in \
+                    DISABLED_RULES \
+                    and cand in scan["attr_test"] \
+                    and test_receiver_known(cand)
+                if (attr_code or attr_test) \
+                        and not attribute_present(cand):
+                    candidates.append(cand)
+                    continue
+                if "dangling_bare" in DISABLED_RULES:
+                    continue
+                if cand not in scan["bare_calls"]:
+                    continue
+                callers = [item for item in
+                           known_code + known_tests
+                           if f"{cand}(" in item.text
+                           and re.search(r"(?<![\w.])"
+                                         + re.escape(cand)
+                                         + r"\s*\(", item.text)]
+                if callers and not bare_present(cand, callers):
+                    candidates.append(cand)
+            if candidates:
+                break
+        if not candidates:
+            for upper in re.findall(r"\b[A-Z]{2,}\b",
+                                    requirement.text):
+                cand = upper.lower()
+                if cand in known_names or attribute_present(cand):
+                    continue
+                pattern = re.compile(
+                    r"@[\w.]+\." + re.escape(cand) + r"\s*\(")
+                if any(pattern.search(item.text)
+                       for item in known_tests + known_code):
+                    candidates.append(cand)
+                    break
+        if not candidates:
+            return None
+        symbol = candidates[0]
+        state_holder[0] = "NOT_FOUND"
+        return finding(
+            "contradicted",
+            f"implementing symbol {symbol} is missing/deleted "
+            "(dangling reference in corpus, no "
+            "definition); sibling coverage is not implementation",
+            2.0, axes("contradicted", "contradicted",
+                      "contradicted", "supported"))
+
     def missing_phrase_identity():
         if "missing_phrase_identity" in DISABLED_RULES:
             return None
@@ -2031,7 +3302,22 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                     / len(req_seq)
                 if phrase > best_phrase:
                     best_phrase = phrase
-        if best_coverage < 0.5 or best_phrase >= 1.0:
+        if best_phrase >= 1.0:
+            return None
+        if best_coverage < 0.5 and (primary_asserted
+                                    or coverage >= 0.72):
+            # Low sibling docstring coverage alone is not
+            # missing identity when the linked primary is
+            # criterion-asserted or strongly covers the
+            # requirement (docstring-less implementation).
+            # Burned dev ledger 2026-12-21 (starlette/uvicorn/
+            # sanic/gunicorn, pre-M-R28): supported/missing-test
+            # never had best coverage below 0.5 with phrase
+            # below 1.0 (0/207 dev+burned), missing-code did
+            # in 16/99, and those weak unasserted siblings were
+            # claimed as trace support (S,S,C,S). A weak
+            # unasserted sibling with no phrase identity is
+            # not implementation evidence.
             return None
         # Semantic guard (2026-12-19 paraphrase ledger): a
         # paraphrased requirement whose implementing docstring is
@@ -2117,22 +3403,28 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
             scored.append(((cover + phrase) / 2, item))
         if not scored:
             return None
-        scored.sort(key=lambda pair: -pair[0])
+        scored.sort(key=lambda pair: (
+            -pair[0],
+            -_exact_token(pair[1].name, requirement.text),
+            -symbol_match(pair[1].name, req_words)))
         score, item = scored[0]
         second = scored[1][0] if len(scored) > 1 else 0.0
-        if score < 0.6 or score - second < 0.1:
+        token_break = len(scored) > 1 and _exact_token(
+            item.name, requirement.text) > _exact_token(
+            scored[1][1].name, requirement.text)
+        if score < 0.6 or (score - second < 0.1
+                           and not token_break):
             return None
         table = definition_table(known_code, known_tests)
-        tested = any(
-            resolves_to(symbol, item.name)
-            for symbol in table["asserted_by"])
+        tested = item_tested(item, table)
         state_holder[0] = "SAME"
         return finding(
             "supported" if tested else "contradicted",
             f"docstring identity {item.name} implements the "
             "requirement; criterion test "
             + ("asserts it" if tested else "does not assert it"),
-            2.0, axes("supported", "supported",
+            1.6 + min(max(score - second, 0.0), 0.4),
+            axes("supported", "supported",
                       "supported" if tested else "contradicted",
                       "supported"))
 
@@ -2176,9 +3468,11 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         if exact:
             if clear is not None:
                 _score, _match, item = clear
-                tested = any(
-                    resolves_to(symbol, item.name)
-                    for symbol in table["asserted_by"])
+                tested = item_tested(item, table)
+                if not tested and exact_presence_guard(item.name):
+                    # Presence first: asserted executable gold
+                    # exists; exact sibling is not missing-test.
+                    return None
                 state_holder[0] = "SAME"
                 return finding(
                     "supported" if tested else "contradicted",
@@ -2187,7 +3481,8 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                     f"requirement; criterion test "
                     + ("asserts it" if tested
                        else "does not assert it"),
-                    2.0, axes("supported", "supported",
+                    exact_margin_raw(),
+                    axes("supported", "supported",
                               "supported" if tested
                               else "contradicted", "supported"))
             return None  # exact-phrase tie: doc_identity decides
@@ -2216,6 +3511,21 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
             tests_for = table["asserted_by"].get(symbol, [])
             named = symbol in table["test_named"]
             if not tests_for and not named:
+                continue
+            # Single ordinary word asserted in a test is usually
+            # a parameter/variable, not missing identity
+            # (burned gunicorn peer, starlette websocket,
+            # 2026-12-21): it hijacked contradicted/supported
+            # verdicts as missing-code. A snake_case symbol, a
+            # test named for it, or code-like naming in the
+            # requirement (backticks/call) is identity; a plain
+            # noun in prose is not.
+            if "absent_ordinary" not in DISABLED_RULES \
+                    and "_" not in symbol and not named \
+                    and not re.search(
+                        r"[`(]" + re.escape(symbol) + r"[`(]"
+                        r"|\b" + re.escape(symbol) + r"\s*\(",
+                        requirement.text):
                 continue
             overlap = max(
                 (len(req_words & _item_content(t))
@@ -2272,6 +3582,9 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         weak = weak_identity()
         if weak is not None:
             return weak
+        dangling = dangling_reference_identity()
+        if dangling is not None:
+            return dangling
         defined = definition_identity()
         if defined is not None:
             return defined
@@ -2315,6 +3628,9 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
     missing = missing_identity()
     if missing is not None:
         return missing
+    dangling = dangling_reference_identity()
+    if dangling is not None:
+        return dangling
     defined = definition_identity()
     if defined is not None:
         return defined
