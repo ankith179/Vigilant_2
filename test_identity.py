@@ -3309,3 +3309,68 @@ def test_unique_asserted_stub_low_score_identity():
                      known_code=known_code,
                      known_tests=known_tests)
     assert "test-named identity candidate" not in finding.reason, finding
+
+
+def test_near_duplicate_docstring_sibling_not_identity():
+    # Fresh dev3 22 Dec 2026: sibling docstring differing in
+    # one token (domain vs local part) masked a stub gold;
+    # swapped pair (number to string vs string to number)
+    # masked a missing gold. Exact docstring present fails
+    # open (presence first).
+    code, tests = _items(
+        "syntax.py",
+        "def validate_domain_name(domain):\n    return None\n"
+        "def validate_local_part(local):\n"
+        "    '''Validates the syntax of the local part of an "
+        "email address.'''\n    return bool(local)\n",
+        "def test_validate_domain_name():\n"
+        "    assert validate_domain_name is not None\n")
+    known_code, known_tests = _full_repo(code, tests)
+    sibling = [i for i in code if i.name == "validate_local_part"]
+    finding = decide(
+        _req("REQ-1 The system must validates the syntax of "
+             "the domain part of an email address"),
+        sibling, tests, known_code=known_code,
+        known_tests=known_tests)
+    assert finding.axes == {
+        "trace": "supported", "consistency": "contradicted",
+        "test_obligation": "supported",
+        "contract_authority": "supported"}, finding
+    assert "validate_domain_name" in finding.reason, finding
+    # Missing gold, swapped-direction sibling only.
+    code, tests = _items(
+        "convert.py",
+        "def string_to_int(string, alphabet):\n"
+        "    '''Convert a string to a number, using the "
+        "given alphabet.'''\n    return len(string)\n",
+        "def test_string_to_int():\n"
+        "    assert string_to_int('a', 'ab') == 1\n")
+    known_code, known_tests = _full_repo(code, tests)
+    finding = decide(
+        _req("REQ-1 The system must convert a number to a "
+             "string, using the given alphabet"),
+        code, tests, known_code=known_code,
+        known_tests=known_tests)
+    assert finding.axes == {
+        "trace": "contradicted", "consistency": "contradicted",
+        "test_obligation": "contradicted",
+        "contract_authority": "supported"}, finding
+    # Control: exact docstring present is supported.
+    code, tests = _items(
+        "syntax.py",
+        "def validate_domain_name(domain):\n"
+        "    '''Validates the syntax of the domain part of "
+        "an email address.'''\n    return bool(domain)\n"
+        "def validate_local_part(local):\n"
+        "    '''Validates the syntax of the local part of an "
+        "email address.'''\n    return bool(local)\n",
+        "def test_validate_domain_name():\n"
+        "    assert validate_domain_name('x')\n")
+    known_code, known_tests = _full_repo(code, tests)
+    finding = decide(
+        _req("REQ-1 The system must validates the syntax of "
+             "the domain part of an email address"),
+        code, tests, known_code=known_code,
+        known_tests=known_tests)
+    assert finding.axes["trace"] == "supported", finding
+    assert finding.axes["consistency"] == "supported", finding

@@ -3694,6 +3694,100 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
             2.0, axes("contradicted", "contradicted",
                       "contradicted", "supported"))
 
+    def near_docstring_identity():
+        if "near_docstring" in DISABLED_RULES:
+            return None
+        """Near-duplicate sibling docstring is not identity.
+
+        Fresh dev3 ledger (2026-12-22): a sibling whose
+        docstring differs from the requirement in exactly one
+        content token (validate the domain part vs the local
+        part) or by a swapped pair (convert a number to a
+        string vs convert a string to a number) satisfied the
+        requirement textually while the implementing symbol
+        was a stub or absent. Audit across dev + fresh +
+        fresh2 + fresh3 (437 cases, declared dev only): an
+        executable docstring window at Hamming distance one
+        (substitution or swap) from the requirement phrase,
+        with no exact docstring window anywhere, fired only
+        on missing-code (16) and contradicted-code (15),
+        never on supported, missing-test or vague. An
+        asserted/test-named stub carrying the differing token
+        (or sharing the sibling prefix) separated the stub
+        cases (13/15, plus isfile by substring) from missing
+        (0/16). Presence first: any exact docstring window,
+        a structural-exact primary, or a strongly covered
+        asserted exact-symbol primary fails open.
+        """
+        if structural_exact or len(known_code) < 10:
+            return None
+        if primary_asserted and exact_symbol(primary) \
+                and coverage >= 0.85:
+            return None
+        seq = _phrase_sequence(requirement.text)
+        if len(seq) < 4:
+            return None
+        near = []
+        for item in known_code:
+            if not _is_function_definition(item):
+                continue
+            doc = _docstring_text(item)
+            if not doc:
+                continue
+            if len(req_words & _content(doc)) \
+                    / max(len(req_words), 1) < 0.5:
+                continue
+            dseq = _phrase_sequence(doc)
+            for start in range(max(1, len(dseq) - len(seq) + 1)):
+                window = dseq[start:start + len(seq)]
+                if len(window) != len(seq):
+                    continue
+                diff = [k for k in range(len(seq))
+                        if window[k] != seq[k]]
+                if not diff:
+                    return None  # exact identity present
+                if len(diff) == 1:
+                    near.append((item, seq[diff[0]]))
+                elif len(diff) == 2 \
+                        and window[diff[0]] == seq[diff[1]] \
+                        and window[diff[1]] == seq[diff[0]]:
+                    near.append((item, seq[diff[0]]))
+                    near.append((item, seq[diff[1]]))
+        if not near:
+            return None
+        table = definition_table(known_code, known_tests)
+        diff_tokens = {token for _item, token in near}
+        near_first = {item.name.split("_")[0]
+                      for item, _token in near}
+        for name, copies in table["by_name"].items():
+            if not all(is_stub(copy) for copy in copies):
+                continue
+            if name not in table["asserted_by"] \
+                    and name not in table["test_named"]:
+                continue
+            if diff_tokens & set(words(name)) \
+                    or any(token in name for token in diff_tokens
+                           if len(token) >= 4) \
+                    or name.split("_")[0] in near_first:
+                state_holder[0] = "STUB"
+                return finding(
+                    "contradicted",
+                    f"linked symbol {name} is a stub; "
+                    f"near-duplicate sibling {near[0][0].name} "
+                    f"docstring differs in one token and is "
+                    f"not implementation",
+                    2.0, axes("supported", "contradicted",
+                              "supported", "supported"))
+        state_holder[0] = "NOT_FOUND"
+        return finding(
+            "contradicted",
+            f"no exact docstring implements the requirement; "
+            f"near-duplicate sibling {near[0][0].name} "
+            f"docstring differs in one token, implementing "
+            f"symbol is missing/deleted",
+            2.0, axes("contradicted", "contradicted",
+                      "contradicted", "supported"))
+
     if not own_criterion:
         stubbed = stub_candidate()
         if stubbed is not None:
@@ -3716,6 +3810,9 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         missing = missing_phrase_identity()
         if missing is not None:
             return missing
+        near = near_docstring_identity()
+        if near is not None:
+            return near
         doc = doc_identity()
         if doc is not None:
             return doc
@@ -3762,6 +3859,9 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
     missing = missing_phrase_identity()
     if missing is not None:
         return missing
+    near = near_docstring_identity()
+    if near is not None:
+        return near
     doc = doc_identity()
     if doc is not None:
         return doc
