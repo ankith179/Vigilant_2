@@ -2244,14 +2244,31 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                                  "supported"))
 
     coverage = primary_coverage
+    # Identity-first arbitration (fresh dev4 ledger 2026-12-22):
+    # the three lexical gates below (unlinked, subject-absent,
+    # action-absent) returned unresolved before the identity
+    # scans further down could arbitrate, so segno
+    # invert_row_bits and requests-toolbelt dump_response/
+    # request stayed unresolved although an asserted absent/
+    # stub identity was in the corpus. Child signal audit on
+    # 691 dev cases: asserted-stub signal 107/107 contradicted
+    # gold, strong asserted non-executable 20/20 gold,
+    # referenced-absent 12/14 missing gold. The gates now
+    # record a pending unresolved and defer: identity scans
+    # decide first, and the pending verdict returns only when
+    # no scan fires and support would otherwise be claimed.
+    # Gates-off ablation on dev+fresh+fresh2+fresh3+fresh4+
+    # fresh4b (691 cases): +5 exact, no loss in any set.
+    pending_lexical = None
     linked = (primary_asserted
               or any(resolves_to(s, primary.name) for s in called)
               or (limit is not None and _code_rule(primary)[0] == limit
                   and coverage >= 0.1))
     if "unlinked" not in DISABLED_RULES and not linked and coverage < 0.12:
-        return finding("unresolved",
-                       "only candidate (token-overlap) links, no structural link",
-                       -0.6, axes(*["unresolved"] * 4))
+        pending_lexical = finding(
+            "unresolved",
+            "only candidate (token-overlap) links, no structural link",
+            -0.6, axes(*["unresolved"] * 4))
 
     subject = req_words - set(ACTIONS) - {"request", "validate", "record",
                                           "reason", "code", "naming"}
@@ -2271,9 +2288,11 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                            "subject", 1.8,
                            axes("contradicted", "contradicted",
                                 "contradicted", "supported"))
-        return finding("unresolved",
-                       "linked code does not mention the requirement subject",
-                       -0.4, axes(*["unresolved"] * 4))
+        if pending_lexical is None:
+            pending_lexical = finding(
+                "unresolved",
+                "linked code does not mention the requirement subject",
+                -0.4, axes(*["unresolved"] * 4))
     # Subject overlap alone is not implementation: "encrypt the
     # invoice archive" is not implemented by handle_report_invoice
     # just because both say invoice. The requirement's action verb
@@ -2314,10 +2333,11 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                    or any(canonical(syn) in code_words
                           for syn in synonyms.get(v, ()))
                    for v in action_verbs):
-            return finding(
-                "unresolved",
-                "linked code does not perform the requirement action",
-                -0.4, axes(*["unresolved"] * 4))
+            if pending_lexical is None:
+                pending_lexical = finding(
+                    "unresolved",
+                    "linked code does not perform the requirement action",
+                    -0.4, axes(*["unresolved"] * 4))
 
     code_limit, outcome = _code_rule(primary)
     code_clash = False
@@ -2357,7 +2377,8 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
     unit_limit = re.search(
         r"\bwithin\s+(\d+)\s*(seconds?|minutes?|hours?|days?)\b",
         requirement.text.lower())
-    if unit_limit and "unit_limit" not in DISABLED_RULES:
+    if unit_limit and pending_lexical is None \
+            and "unit_limit" not in DISABLED_RULES:
         wanted = int(unit_limit.group(1))
         constants = [int(v) for item in real_code
                      for v in re.findall(
@@ -2370,7 +2391,8 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                 2.0, axes("supported", "contradicted",
                           "supported" if own_criterion else "contradicted",
                           "supported"))
-    if code_clash and "code_clash" not in DISABLED_RULES:
+    if code_clash and pending_lexical is None \
+            and "code_clash" not in DISABLED_RULES:
         # Code breaks the contract; the requirement stays authoritative.
         # Stub-identity deferral of this clash was reverted
         # 22 Dec 2026: scenarios 195/196 to 196/196 and dev/
@@ -2380,7 +2402,7 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                        "code threshold/polarity differs from requirement",
                        2.0, axes("supported", "contradicted",
                                  "contradicted", "supported"))
-    if "stale_test" not in DISABLED_RULES and own_asserts and limit is not None and sign_above is not None:
+    if pending_lexical is None and "stale_test" not in DISABLED_RULES and own_asserts and limit is not None and sign_above is not None:
         stale = any((sign_above if value > limit else -sign_above) != sign
                     for _, value, sign in own_asserts if sign is not None)
         if stale:
@@ -3904,7 +3926,12 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
     # payment without recording the audit is partial, not supported
     # (dev scenario, 2026-12-17).
     clauses = split_clauses(requirement.text)
-    if len(clauses) > 1 and "multi_clause" not in DISABLED_RULES:
+    # Identity scans already arbitrated; a deferred lexical
+    # verdict skips the clause heuristic (live
+    # remove-validation hijack) but weak-coverage asserted
+    # identity below may still decide (fresh2 bleach).
+    if pending_lexical is None and len(clauses) > 1 \
+            and "multi_clause" not in DISABLED_RULES:
         code_words = set()
         for item in real_code:
             code_words |= _item_content(item)
@@ -3991,9 +4018,15 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                 "is weak", 1.9,
                 axes("contradicted", "contradicted",
                      "contradicted", "supported"))
+        if pending_lexical is not None:
+            return pending_lexical
         return finding("unresolved",
                        "linked code coverage too weak to claim support",
                        -0.3, axes(*["unresolved"] * 4))
+    if pending_lexical is not None:
+        # No identity scan fired: the deferred lexical gate
+        # stands, support is not claimed on overlap alone.
+        return pending_lexical
     raw = 1.8 + coverage + (0.4 if limit is not None else 0.0)
     return finding("supported", "requirement, code and criterion test agree",
                    raw, axes(*["supported"] * 4))

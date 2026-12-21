@@ -3427,3 +3427,45 @@ def test_mixed_none_and_value_assertions_are_not_noop():
         "trace": "supported", "consistency": "contradicted",
         "test_obligation": "supported",
         "contract_authority": "supported"}, finding
+
+
+def test_identity_first_arbitration_before_lexical_gates():
+    # Fresh dev4 segno invert_row_bits / toolbelt dump_response:
+    # lexical gates returned unresolved before identity scans
+    # could arbitrate an asserted absent symbol. The gate now
+    # defers; the absent-symbol identity decides missing axes.
+    code, tests = _items(
+        "grid.py",
+        "def render_grid(rows):\n"
+        "    '''Render the grid rows for display.'''\n"
+        "    return list(rows)\n",
+        "def test_invert_row_bits():\n"
+        "    assert invert_row_bits([0, 1]) == [1, 0]\n")
+    known_code, known_tests = _full_repo(code, tests)
+    finding = decide(
+        _req("REQ-1 The system must inverts the row bits "
+             "0 -> 1, 1 -> 0"),
+        code, tests, known_code=known_code,
+        known_tests=known_tests)
+    assert finding.axes == {
+        "trace": "contradicted", "consistency": "contradicted",
+        "test_obligation": "contradicted",
+        "contract_authority": "supported"}, finding
+    # Control: no identity scan fires (small corpus, action
+    # absent from linked code): deferred gate stands as
+    # unresolved, support is not claimed on overlap alone.
+    code, tests = _items(
+        "grid.py",
+        "def archive_invoice(invoice):\n"
+        "    '''Store the invoice archive entry.'''\n"
+        "    return invoice\n",
+        "def test_archive_invoice():\n"
+        "    assert archive_invoice(1) == 1\n")
+    finding = decide(
+        _req("REQ-1 The system must send the invoice archive "
+             "entry"),
+        code, tests, known_code=code, known_tests=tests)
+    assert finding.axes == {
+        "trace": "unresolved", "consistency": "unresolved",
+        "test_obligation": "unresolved",
+        "contract_authority": "unresolved"}, finding
