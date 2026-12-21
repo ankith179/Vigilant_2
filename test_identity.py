@@ -3374,3 +3374,56 @@ def test_near_duplicate_docstring_sibling_not_identity():
         known_tests=known_tests)
     assert finding.axes["trace"] == "supported", finding
     assert finding.axes["consistency"] == "supported", finding
+
+
+def test_package_init_definition_pairs_with_package_import():
+    # Definition in pkg/__init__.py, test imports pkg.symbol:
+    # identity is SAME, not a sibling copy. A same-named symbol
+    # in another package's __init__.py stays SIBLING.
+    code, _ = _items(
+        "pkg/__init__.py",
+        "def schedule_timeout(deadline):\n"
+        "    '''Schedule the timeout at absolute time.'''\n"
+        "    return deadline\n")
+    _c, tests = _items(
+        "tests/test_timeout.py", "",
+        "from pkg import schedule_timeout\n"
+        "def test_schedule_timeout():\n"
+        "    assert schedule_timeout(1) == 1\n")
+    assert identity_state("schedule_timeout", tests[0], code) == "SAME"
+    assert identity_state("pkg.schedule_timeout", tests[0],
+                          code) == "SAME"
+    other, _ = _items(
+        "other/__init__.py",
+        "def schedule_timeout(deadline):\n"
+        "    '''Schedule the timeout at absolute time.'''\n"
+        "    return deadline\n")
+    assert identity_state("schedule_timeout", tests[0],
+                          other) == "SIBLING"
+    assert identity_state("pkg.schedule_timeout", tests[0],
+                          other) == "SIBLING"
+
+
+def test_mixed_none_and_value_assertions_are_not_noop():
+    # Fresh dev4 h11: None for incomplete input plus a real
+    # value for complete input is criterion evidence; the
+    # stub identity must still decide contradicted.
+    code, tests = _items(
+        "buffer.py",
+        "def extract_next_line():\n    return None\n"
+        "def extract_lines():\n"
+        "    '''Extract lines from the buffer.'''\n    return []\n",
+        "def test_extract_next_line():\n"
+        "    assert extract_next_line() is None\n"
+        "    assert extract_next_line() == b'123'\n")
+    known_code, known_tests = _full_repo(code, tests)
+    sibling = [i for i in code if i.name == "extract_lines"]
+    finding = decide(
+        _req("REQ-1 The system must extract the first line, "
+             "if it is completed in the buffer"),
+        sibling, tests, known_code=known_code,
+        known_tests=known_tests)
+    assert finding.axes == {
+        "trace": "supported", "consistency": "contradicted",
+        "test_obligation": "supported",
+        "contract_authority": "supported"}, finding

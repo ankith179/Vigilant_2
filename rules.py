@@ -924,24 +924,47 @@ def _stem(path):
                   .rsplit("/", 1)[-1])
 
 
+def _module_names(item):
+    """Importable module names for a chunk's file.
+
+    A package ``__init__.py`` is imported by its package name
+    (``from pkg import symbol``), not as ``__init__``; without
+    the parent name a definition there looks like an unrelated
+    sibling copy to a test importing the package.
+    """
+    stem = _stem(item.path)
+    names = {stem} if stem else set()
+    if stem == "__init__":
+        parts = (item.path or "").replace("\\", "/").split("/")
+        if len(parts) >= 2 and parts[-2]:
+            names.add(parts[-2])
+    return names
+
+
 def same_module(first, second):
     """Same symbol identity needs the same module, not just the name.
 
     A same-named function in another file/case is a different symbol:
     it neither covers a deletion nor satisfies a test obligation.
     Test files pair with their module (test_x.py with x.py), and a
-    test importing the module counts too.
+    test importing the module counts too. A package __init__.py
+    pairs by package name only, so a same-named symbol in another
+    package's __init__.py stays a sibling.
     """
-    a, b = _stem(first.path), _stem(second.path)
-    if not a or not b:
+    a_names, b_names = _module_names(first), _module_names(second)
+    if not a_names or not b_names:
         return True
-    if a == b or a == f"test_{b}" or b == f"test_{a}" \
-            or a == f"{b}_test" or b == f"{a}_test":
-        return True
-    return bool(re.search(rf"^imports .*\b{re.escape(b)}\b",
-                          first.text, flags=re.M)
-                or re.search(rf"^imports .*\b{re.escape(a)}\b",
-                             second.text, flags=re.M))
+    for a in a_names:
+        for b in b_names:
+            if a == b or a == f"test_{b}" or b == f"test_{a}" \
+                    or a == f"{b}_test" or b == f"{a}_test":
+                return True
+    return bool(any(re.search(rf"^imports .*\b{re.escape(b)}\b",
+                              first.text, flags=re.M)
+                    for b in b_names)
+                or any(re.search(rf"^imports .*\b{re.escape(a)}\b",
+                                 second.text, flags=re.M)
+                       for a in a_names))
 
 
 IDENTITY_STATES = ("SAME", "SIBLING", "STUB", "NOT_FOUND",
@@ -1036,7 +1059,7 @@ def identity_state(symbol, test, known_code, alias_target=None):
         qualifier = target.rsplit(".", 1)[0]
         module = qualifier.rsplit(".", 1)[-1]
         qualified = [i for i in copies
-                     if _stem(i.path) == module
+                     if module in _module_names(i)
                      or i.id.split(":", 1)[-1] == target
                      or i.id.split(":", 1)[-1].endswith(
                          "." + target)]
@@ -1915,6 +1938,17 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         if re.search(re.escape(symbol)
                      + r"\((?:[^()]|\([^()]*\))*\)\s+is\s+None",
                      test.text, flags=re.S):
+            # Mixed assertions (fresh dev4 h11
+            # maybe_extract_next_line): None for incomplete
+            # input plus a real value for complete input is a
+            # criterion test, not a no-op proof. Only an
+            # all-None assertion set is intentional noop.
+            if re.search(
+                    r"assert[^\n]*\b" + re.escape(symbol)
+                    + r"\s*\((?:[^()]|\([^()]*\))*\)\s*"
+                    r"(?:==|!=|<=|>=|<|>|in\b|not\s+in\b)",
+                    test.text, flags=re.S):
+                return False
             return True
         if re.search(r"\.set\(\s*[\"']" + re.escape(symbol)
                      + r"[\"']", test.text):
