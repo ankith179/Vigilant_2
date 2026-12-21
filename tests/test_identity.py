@@ -3028,6 +3028,69 @@ def test_dangling_patch_object_present_controls():
         assert "dangling" not in finding.reason, finding
 
 
+def test_dangling_bare_reference_is_missing_code():
+    # Definition removed; corpus still references it as a
+    # bare value (argument, keyword value, literal, return)
+    # while a sibling satisfies the requirement words.
+    for referrer in (
+            "def checkout(order):\n"
+            "    register(compute_invoice)\n"
+            "    return order\n",
+            "def checkout(order):\n"
+            "    return run(callback=compute_invoice)\n",
+            "def checkout(order):\n"
+            "    handlers = [compute_invoice]\n"
+            "    return handlers\n",
+            "def checkout(order):\n"
+            "    return compute_invoice\n"):
+        finding = _icase(
+            [("pkg/billing.py", _CI_SIBLING + referrer),
+             ("test_billing.py", _CI_TEST)], _CI_REQ)
+        assert "dangling" in finding.reason, finding
+        assert "compute_invoice" in finding.reason, finding
+
+
+def test_dangling_bare_reference_present_controls():
+    # Parameter, import, assignment, star import and
+    # definition-present bare references are not dangling.
+    referrer = ("def checkout(order):\n"
+                "    register(compute_invoice)\n"
+                "    return order\n")
+    cases = [
+        # parameter binding
+        [("pkg/billing.py", _CI_SIBLING +
+          "def checkout(order, compute_invoice):\n"
+          "    register(compute_invoice)\n"
+          "    return order\n"),
+         ("test_billing.py", _CI_TEST)],
+        # imported binding
+        [("pkg/billing.py",
+          "from external_lib import compute_invoice\n"
+          + _CI_SIBLING + referrer),
+         ("test_billing.py", _CI_TEST)],
+        # assignment binding
+        [("pkg/billing.py",
+          "compute_invoice = make_invoice\n"
+          + _CI_SIBLING + referrer),
+         ("test_billing.py", _CI_TEST)],
+        # star import may bind it
+        [("pkg/billing.py",
+          "from external_lib import *\n"
+          + _CI_SIBLING + referrer),
+         ("test_billing.py", _CI_TEST)],
+        # definition present
+        [("pkg/billing.py",
+          "def compute_invoice(order):\n"
+          "    '''Compute invoice totals for an order.'''\n"
+          "    return order\n" + _CI_SIBLING + referrer),
+         ("test_billing.py", _CI_TEST)],
+    ]
+    assert len(cases) == 5
+    for files in cases:
+        finding = _icase(files, _CI_REQ)
+        assert "dangling" not in finding.reason, finding
+
+
 def test_dangling_stopword_gap_candidate_is_missing_code():
     # Natural docstring inserts "the" inside the symbol name:
     # register_futures is never a contiguous n-gram of
@@ -3094,3 +3157,92 @@ def test_exact_presence_guard_unified_paths():
         "def test_compute_invoice_total():\n"
         "    assert compute_invoice_total(2) == 4\n")
     assert finding.axes["test_obligation"] == "contradicted", finding
+
+
+def test_exact_variant_absent_named_is_missing_code():
+    # Wrapper removed, _iter sibling has identical docstring and
+    # no test; test named for wrapper asserts it: missing-code,
+    # not missing-test for the sibling.
+    code, tests = _items(
+        "iterutils.py",
+        "def strip_end_iter(values):\n"
+        "    '''Strips values from the end of an iterable.'''\n"
+        "    yield from values\n",
+        "def test_strip_end():\n"
+        "    assert strip_end([1, 0]) == [1]\n")
+    known_code, known_tests = _full_repo(code, tests)
+    finding = decide(
+        _req("REQ-1 The system must strips values from the "
+             "end of an iterable"),
+        code, tests, known_code=known_code,
+        known_tests=known_tests)
+    assert finding.axes == {
+        "trace": "contradicted", "consistency": "contradicted",
+        "test_obligation": "contradicted",
+        "contract_authority": "supported"}, finding
+    assert "strip_end" in finding.reason, finding
+    # Control: wrapper present and asserted is supported.
+    code, tests = _items(
+        "iterutils.py",
+        "def strip_end(values):\n"
+        "    '''Strips values from the end of an iterable.'''\n"
+        "    return list(values)\n"
+        "def strip_end_iter(values):\n"
+        "    '''Strips values from the end of an iterable.'''\n"
+        "    yield from values\n",
+        "def test_strip_end():\n"
+        "    assert strip_end([1, 0]) == [1]\n")
+    known_code, known_tests = _full_repo(code, tests)
+    finding = decide(
+        _req("REQ-1 The system must strips values from the "
+             "end of an iterable"),
+        code, tests, known_code=known_code,
+        known_tests=known_tests)
+    assert finding.axes["trace"] == "supported", finding
+
+
+
+
+
+def test_unique_asserted_stub_low_score_identity():
+    # Fresh dev 22 Dec 2026: stub gold asserted by a test not
+    # named test_<symbol>, symbol words absent from the
+    # requirement, score below the 0.85 gate, but it is the
+    # only asserted stub in the corpus: identity still holds.
+    code, tests = _items(
+        "serving.py",
+        "def launch_widget(app):\n    return None\n"
+        "def make_server(app):\n"
+        "    '''Development server helpers for applications.'''\n"
+        "    return app\n",
+        "def test_port_is_int():\n"
+        "    assert launch_widget('app') is not None\n")
+    known_code, known_tests = _full_repo(code, tests)
+    req = _req("REQ-1 The system must start a development "
+               "server for an application")
+    sibling = [i for i in code if i.name == "make_server"]
+    finding = decide(req, sibling, tests, known_code=known_code,
+                     known_tests=known_tests)
+    assert finding.axes == {
+        "trace": "supported", "consistency": "contradicted",
+        "test_obligation": "supported",
+        "contract_authority": "supported"}, finding
+    # Control: a second asserted stub removes uniqueness, so
+    # the low score no longer decides on its own.
+    code2, tests2 = _items(
+        "serving.py",
+        "def launch_widget(app):\n    return None\n"
+        "def other_widget(app):\n    return None\n"
+        "def make_server(app):\n"
+        "    '''Development server helpers for applications.'''\n"
+        "    return app\n",
+        "def test_port_is_int():\n"
+        "    assert launch_widget('app') is not None\n"
+        "def test_other_port():\n"
+        "    assert other_widget('app') is not None\n")
+    known_code, known_tests = _full_repo(code2, tests2)
+    sibling = [i for i in code2 if i.name == "make_server"]
+    finding = decide(req, sibling, tests2,
+                     known_code=known_code,
+                     known_tests=known_tests)
+    assert "test-named identity candidate" not in finding.reason, finding
