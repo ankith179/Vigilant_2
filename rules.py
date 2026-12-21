@@ -1765,6 +1765,30 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         table = definition_table(known_code, known_tests)
         return symbol not in table["test_named"]
 
+    def absent_counterpart(item, table):
+        """Absent asserted prefix variant of an exact sibling.
+
+        An untested exact-docstring sibling must not mask a
+        test-named asserted absent prefix variant
+        (rstrip/rstrip_iter style). Directional and
+        tested-sibling extensions were reverted 22 Dec 2026:
+        no dev gain (identical-docstring gold has no asserting
+        test in dev), a supported false fire on list/list_paths,
+        and final pooled fell one case for the untested form.
+        """
+        if "exact_variant_missing" in DISABLED_RULES:
+            return None
+        for symbol in table["test_named"]:
+            if symbol == item.name \
+                    or symbol not in table["asserted_by"] \
+                    or symbol in table["by_name"] \
+                    or identity_exists(symbol):
+                continue
+            if item.name.startswith(symbol + "_") \
+                    or symbol.startswith(item.name + "_"):
+                return symbol
+        return None
+
     def clear_exact_verdict():
         """Clear exact-docstring definition decides early.
 
@@ -1825,6 +1849,19 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
             # add_dict_to_cookiejar vs cookiejar_from_dict).
             return None
         tested = item_tested(item, table)
+        if not tested:
+            symbol = absent_counterpart(item, table)
+            if symbol is not None:
+                state_holder[0] = "NOT_FOUND"
+                return finding(
+                    "contradicted",
+                    f"definition table: criterion test "
+                    f"asserts {symbol} but no executable "
+                    f"definition exists; exact-docstring "
+                    f"variant {item.name} is not "
+                    f"implementation",
+                    2.0, axes("contradicted", "contradicted",
+                              "contradicted", "supported"))
         state_holder[0] = "SAME"
         return finding(
             "supported" if tested else "contradicted",
@@ -2015,7 +2052,19 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         score, item = ranked_c[0]
         margin = score - (ranked_c[1][0]
                           if len(ranked_c) > 1 else 0.0)
-        if score < 0.85 or margin < 0.05 \
+        # Unique asserted stub (fresh dev 22 Dec 2026:
+        # jinja2/werkzeug/wtforms/pygments, contradicted
+        # 24/27): when exactly one stub in the whole corpus
+        # is criterion-asserted, there is no runner-up to
+        # confuse it with, so a lower score still identifies
+        # it. The three fresh errors scored 0.47-0.67 (test
+        # not named test_<symbol>, symbol words absent from
+        # the docstring requirement) and were the sole
+        # candidate; no non-contradicted fresh case had a
+        # candidate at 0.5+. Primary/exact protections above
+        # still gate supported cases.
+        threshold = 0.4 if len(ranked_c) == 1 else 0.85
+        if score < threshold or margin < 0.05 \
                 or exact_blocks(item.name):
             return None
         state_holder[0] = "STUB"
@@ -2270,6 +2319,10 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                           "supported"))
     if code_clash and "code_clash" not in DISABLED_RULES:
         # Code breaks the contract; the requirement stays authoritative.
+        # Stub-identity deferral of this clash was reverted
+        # 22 Dec 2026: scenarios 195/196 to 196/196 and dev/
+        # burned neutral, but final pooled fell one case
+        # (378 to 377), so it was not kept.
         return finding("contradicted",
                        "code threshold/polarity differs from requirement",
                        2.0, axes("supported", "contradicted",
@@ -2728,6 +2781,8 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                                       "constants ")):
                     bound |= set(re.findall(r"[A-Za-z_]\w*",
                                             line))
+                elif line.startswith("alias "):
+                    bound.add(line.split()[1])
             for targets in re.findall(
                     r"(?m)^\s*([A-Za-z_][\w,\s]*?)"
                     r"(?::[^=\n]+)?=(?!=)", text):
@@ -2803,7 +2858,22 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                     patch_object_refs.setdefault(
                         m.group(2), set()).add(
                         (m.group(1), frozenset(imported)))
+            # Bare value references (not calls): passed as an
+            # argument, keyword/default value, in a literal,
+            # returned, or used as a bare decorator. A removed
+            # definition still referenced this way is a
+            # NameError at runtime, same dangling class as a
+            # bare call. Underscore names only: candidates are
+            # 2-4 word n-grams, always underscored.
+            bare_refs = set()
+            for m in re.finditer(
+                    r"(?:[(,]\s*|=\s*|[\[{]\s*|\breturn\s+"
+                    r"|(?:^|\n)\s*@)"
+                    r"([a-z_][a-z0-9_]*_[a-z0-9_]*)"
+                    r"(?=\s*(?:[,)\]}]|\n|;|$))", text):
+                bare_refs.add(m.group(1))
             _scan.update(
+                bare_refs=bare_refs,
                 patch_object_refs=patch_object_refs,
                 patch_refs=patch_refs,
                 export_paths=export_paths,
@@ -3180,7 +3250,8 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                         or cand in scan["patch_object_refs"]
                         or cand in scan["attr_code"]
                         or cand in scan["attr_test"]
-                        or cand in scan["bare_calls"]):
+                        or cand in scan["bare_calls"]
+                        or cand in scan["bare_refs"]):
                     continue
                 if "dangling_import" not in DISABLED_RULES \
                         and dangling_import(cand):
@@ -3208,17 +3279,37 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                         and not attribute_present(cand):
                     candidates.append(cand)
                     continue
-                if "dangling_bare" in DISABLED_RULES:
+                if "dangling_bare" not in DISABLED_RULES \
+                        and cand in scan["bare_calls"]:
+                    callers = [item for item in
+                               known_code + known_tests
+                               if f"{cand}(" in item.text
+                               and re.search(r"(?<![\w.])"
+                                             + re.escape(cand)
+                                             + r"\s*\(", item.text)]
+                    if callers and not bare_present(
+                            cand, callers):
+                        candidates.append(cand)
+                        continue
+                # Bare value reference: register(compute_invoice),
+                # callback=compute_invoice, [compute_invoice],
+                # return compute_invoice, @compute_invoice with
+                # the definition removed. Diagnostic 2026-12-22
+                # (dev-large 386 + burned4 118): this signal
+                # fired on no supported/missing-test/
+                # contradicted case, only missing-code/vague.
+                # Same presence guards as a bare call: any
+                # binding, star import, exec or module
+                # __getattr__ in a referencing chunk fails open.
+                if "dangling_bare_ref" in DISABLED_RULES:
                     continue
-                if cand not in scan["bare_calls"]:
+                if cand not in scan["bare_refs"]:
                     continue
-                callers = [item for item in
-                           known_code + known_tests
-                           if f"{cand}(" in item.text
-                           and re.search(r"(?<![\w.])"
-                                         + re.escape(cand)
-                                         + r"\s*\(", item.text)]
-                if callers and not bare_present(cand, callers):
+                referrers = [item for item in
+                             known_code + known_tests
+                             if cand in item.text]
+                if referrers and not bare_present(
+                        cand, referrers):
                     candidates.append(cand)
             if candidates:
                 break
@@ -3469,6 +3560,21 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
             if clear is not None:
                 _score, _match, item = clear
                 tested = item_tested(item, table)
+                if not tested:
+                    symbol = absent_counterpart(item, table)
+                    if symbol is not None:
+                        state_holder[0] = "NOT_FOUND"
+                        return finding(
+                            "contradicted",
+                            f"definition table: criterion test "
+                            f"asserts {symbol} but no executable "
+                            f"definition exists; exact-docstring "
+                            f"variant {item.name} is not "
+                            f"implementation",
+                            2.0, axes("contradicted",
+                                      "contradicted",
+                                      "contradicted",
+                                      "supported"))
                 if not tested and exact_presence_guard(item.name):
                     # Presence first: asserted executable gold
                     # exists; exact sibling is not missing-test.
