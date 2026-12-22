@@ -285,9 +285,26 @@ def _test_source(item):
     # Strip every parser header/metadata line: a leftover
     # "constants X = 1" line is invalid Python, which forced
     # the regex fallback and counted locals (dt_exp) as
-    # missing symbols on dev dateutil.
+    # missing symbols on dev dateutil. A multi-line docstring
+    # header value also leaves continuation lines behind
+    # (fresh6 decorator: doctest lines before the def broke
+    # parsing, and the regex fallback then scanned the 45KB
+    # constants doc string, counting prose words such as
+    # "lists"/"implementation" as criterion symbols). When a
+    # symbol header opens the chunk, drop the whole header
+    # block up to the definition itself; a class chunk has
+    # no definition body, so nothing remains. Plain chunks
+    # without a symbol header are unchanged.
+    lines = item.text.splitlines()
+    if lines and lines[0].startswith("symbol "):
+        for index, line in enumerate(lines):
+            if re.match(r"(@|async def |def |class )", line):
+                lines = lines[index:]
+                break
+        else:
+            return ""
     return "\n".join(
-        line for line in item.text.splitlines()
+        line for line in lines
         if not re.match(r"(symbol|docstring|calls|imports|alias|constants|requires|methods|bases|attributes) ", line))
 
 
@@ -499,7 +516,10 @@ def _identity_candidates_regex(item, plain_anywhere=False):
     plain references the test is named for token-for-token."""
     found = []
     test_tokens = item.name.split("_")
-    for line in item.text.splitlines():
+    # Metadata headers are not assertions: scanning raw chunk
+    # text counted prose inside a constants doc string as
+    # criterion symbols (fresh6 decorator).
+    for line in _test_source(item).splitlines():
         if not re.search(r"\bassert\w*\b|\braises\b|\bexpect\s*\(", line):
             continue
         line = re.sub(r"'[^']*'|\"[^\"]*\"", " ", line)
@@ -1556,13 +1576,17 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                 "module copy does not implement it",
                 2.0, axes("supported", "contradicted",
                           "supported", "supported"))
-        if len(known_code) >= 50 and sum(
+        if len(known_code) >= 20 and sum(
                 1 for i in known_code
                 if i.name == primary.name) == 1:
             # Unique exact-name symbol in a full indexed repo is
             # the identity (prepare_method); test-module import
-            # pairing is unreliable there. Small corpora keep the
-            # sibling-fallback removal below.
+            # pairing is unreliable there. Fresh6 decorator
+            # (33 code chunks) and mccabe (40) are full small
+            # repos whose unique fix/make/complexity copies were
+            # claimed sibling-only under the old 50 gate. Small
+            # scenario corpora keep the sibling-fallback
+            # removal below.
             pass
         else:
             return finding(
@@ -2222,6 +2246,43 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
     # Algorithm.from_jwk/to_jwk hijacking missing-code cases
     # for unrelated symbols). A sole abstract copy still
     # counts: nothing implements it.
+    # Exact-docstring stub identity beats an asserted sibling
+    # stub primary (dev click add_source: picked primary was
+    # the asserted group/command stub, gold add_source stub
+    # with the exact requirement docstring sat in the picks,
+    # and obligation was judged on the sibling). Promote the
+    # exact stub so the stub verdict below judges it.
+    if is_stub(primary):
+        _req_seq = _phrase_sequence(requirement.text)
+        _test_names = {t.name for t in known_tests}
+        if len(_req_seq) >= 3:
+            for _item in code_items:
+                if _item.name == primary.name \
+                        or not is_stub(_item) \
+                        or intentional_override(_item):
+                    continue
+                _doc = _docstring_text(_item)
+                # Mutation stubs lose the gold docstring, so a
+                # distinctive test-named stub whose symbol
+                # words all appear in the requirement is the
+                # same identity evidence (test_add_source).
+                _test_named = "_" in _item.name and (
+                    f"test_{_item.name}" in _test_names
+                    ) and symbol_match(
+                        _item.name, req_words) >= 0.99
+                if _test_named or (_doc and len(
+                        req_words & _content(_doc))
+                        / max(len(req_words), 1) >= 0.6
+                        and _longest_phrase(
+                            _req_seq,
+                            _phrase_sequence(_doc))
+                        / len(_req_seq) >= 1.0):
+                    primary = _item
+                    primary_asserted = any(
+                        resolves_to(s, primary.name)
+                        and identity_test(t, primary)
+                        for t, s in asserted)
+                    break
     declaration_stub = is_stub(primary) and (
         "@abstractmethod" in primary.text
         or "@overload" in primary.text) and any(
@@ -2239,7 +2300,17 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         # implement the requirement. Coverage alone is not a link:
         # a genuinely empty no-op (nolog) or a distractor stub
         # sharing subject words must not become the verdict.
-        tested = primary_asserted
+        # Obligation is corpus evidence, not pick evidence: a
+        # criterion test asserting the stub symbol counts even
+        # when retrieval did not pick it (dev click add_source
+        # after header-prose symbols were removed; the plain
+        # assertion test was in the known corpus, unpicked).
+        tested = primary_asserted or any(
+            resolves_to(symbol, primary.name)
+            and (identity_test(test, primary)
+                 or test.name == f"test_{primary.name}")
+            for test in known_tests
+            for symbol in criterion_symbols(test))
         return finding("contradicted",
                        "linked code is a stub (empty, return None or "
                        "NotImplemented), behaviour not implemented",

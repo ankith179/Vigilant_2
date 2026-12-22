@@ -3496,3 +3496,117 @@ def test_generic_function_definition_is_executable_identity():
         "formats.py",
         "def register_format[F](name):\n    return None\n")
     assert not _is_function_definition(stub[0])
+
+
+def test_header_metadata_prose_is_not_criterion_symbol():
+    # Fresh dev6 decorator: a multi-line docstring header broke
+    # parsing and the regex fallback scanned the constants doc
+    # string, counting prose words (lists, implementation) as
+    # criterion symbols and claiming them missing/deleted.
+    item = Artifact(
+        "tests/documentation.py:test_ancestors", "test",
+        "test_ancestors",
+        "symbol test_ancestors kind test file "
+        "tests/documentation.py line 1\n"
+        "docstring >>> lists = ancestors(A, B)\n"
+        "... assert lists == [[A], [B]]\n"
+        "calls ancestors\n"
+        "def test_ancestors():\n"
+        "    assert ancestors(A, B) == [[A], [B]]\n"
+        "imports decorator\n"
+        "constants doc = 'assert implementation (lists of "
+        "functions) and assert function (implementation)'\n",
+        "tests/documentation.py", 1)
+    assert criterion_symbols(item) == ["ancestors"]
+    # Control: a class chunk (header + methods line, no def
+    # body) yields no criterion symbols from its metadata.
+    klass = Artifact(
+        "tests/documentation.py:Future", "test", "Future",
+        "symbol Future kind test file tests/documentation.py "
+        "line 2\n"
+        "docstring A class converting blocking functions\n"
+        "into asynchronous functions by using threads.\n"
+        "methods __init__ result\n"
+        "bases threading.Thread\n"
+        "constants doc = 'assert implementation (lists)'\n",
+        "tests/documentation.py", 2)
+    assert criterion_symbols(klass) == []
+
+
+def test_unique_copy_in_small_full_repo_is_identity():
+    # Fresh6 decorator/mccabe: unique fix/make/complexity copy
+    # in a full small repo (33-40 code chunks) was claimed
+    # sibling-only because test-module pairing failed and the
+    # unique-copy gate required 50 chunks. Small scenario
+    # corpora keep sibling removal (test_sibling_fallback_
+    # removed, one chunk).
+    fillers = "".join(
+        f"def helper_{n}(x):\n    return x + {n}\n"
+        for n in range(24))
+    code, tests = _items(
+        "pkg/__init__.py",
+        "def fix_args(args):\n"
+        "    '''Fix args to be consistent with the signature.'''\n"
+        "    return args\n" + fillers,
+        "def test_fix_args():\n"
+        "    assert fix_args(1) == 1\n")
+    finding = decide(
+        _req("The system must fix args to be consistent with "
+             "the signature"),
+        code, tests, known_code=code, known_tests=tests)
+    assert finding.axes == {
+        "trace": "supported", "consistency": "supported",
+        "test_obligation": "supported",
+        "contract_authority": "supported"}, finding
+
+
+def test_stub_obligation_counts_known_unpicked_test():
+    # Dev click add_source: criterion test asserting the stub
+    # was in the known corpus but not picked as evidence, so
+    # test_obligation was contradicted instead of supported.
+    code, tests = _items(
+        "core.py",
+        "def add_source(group):\n"
+        "    '''Add a group as a source of commands.'''\n"
+        "    return None\n",
+        "def test_add_source():\n"
+        "    assert add_source(1) is not None\n")
+    finding = decide(
+        _req("The system must add a group as a source of "
+             "commands"),
+        code, [], known_code=code, known_tests=tests)
+    assert finding.axes == {
+        "trace": "supported", "consistency": "contradicted",
+        "test_obligation": "supported",
+        "contract_authority": "supported"}, finding
+    # Control: no known criterion test, obligation unmet.
+    finding = decide(
+        _req("The system must add a group as a source of "
+             "commands"),
+        code, [], known_code=code, known_tests=[])
+    assert finding.axes["test_obligation"] == "contradicted", \
+        finding
+
+
+def test_test_named_stub_beats_asserted_sibling_stub():
+    # Dev click add_source: asserted sibling stub (group) was
+    # primary, gold test-named stub add_source sat in picks.
+    code, tests = _items(
+        "core.py",
+        "def group(name):\n"
+        "    '''Create a group of commands.'''\n"
+        "    return None\n"
+        "def add_source(group):\n"
+        "    return None\n",
+        "def test_group():\n"
+        "    assert group(1) is not None\n"
+        "def test_add_source():\n"
+        "    assert add_source(1) is not None\n")
+    finding = decide(
+        _req("The system must add a group as a source of "
+             "commands"),
+        code, tests[:1], known_code=code, known_tests=tests)
+    assert finding.axes == {
+        "trace": "supported", "consistency": "contradicted",
+        "test_obligation": "supported",
+        "contract_authority": "supported"}, finding
