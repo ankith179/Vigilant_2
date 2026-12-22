@@ -3469,3 +3469,30 @@ def test_identity_first_arbitration_before_lexical_gates():
         "trace": "unresolved", "consistency": "unresolved",
         "test_obligation": "unresolved",
         "contract_authority": "unresolved"}, finding
+
+
+def test_generic_function_definition_is_executable_identity():
+    # Fresh dev5 jsonschema: def checks[F](...) was not an
+    # executable definition, so exact-docstring identity missed
+    # the present gold and missing-phrase claimed it missing.
+    from rules import _is_function_definition, definition_table
+    code, tests = _items(
+        "formats.py",
+        "def register_format[F](name):\n"
+        "    '''Register a decorated function as validating "
+        "a new format.'''\n"
+        "    return name\n"
+        "def register_other(name):\n"
+        "    '''Register another format handler.'''\n"
+        "    return name\n",
+        "def test_register_format():\n"
+        "    assert register_format('x') == 'x'\n")
+    gold = [i for i in code if i.name == "register_format"][0]
+    assert _is_function_definition(gold)
+    table = definition_table(code, tests)
+    assert gold in table["executable"]["register_format"]
+    # Control: a generic stub is still a stub, not executable.
+    stub, _ = _items(
+        "formats.py",
+        "def register_format[F](name):\n    return None\n")
+    assert not _is_function_definition(stub[0])

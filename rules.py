@@ -1223,9 +1223,13 @@ def _is_function_definition(item):
     if cached is not None and cached[0] is item.text \
             and cached[1] == item.name:
         return cached[2]
+    # Python 3.12 generic syntax def name[T](...) is still an
+    # executable definition (fresh dev5 jsonschema checks[F]);
+    # requiring "(" immediately after the name hid it from the
+    # definition table and exact-docstring identity.
     result = not is_stub(item) and bool(re.search(
         r"(?m)^\s*(?:async\s+)?def\s+" + re.escape(item.name)
-        + r"\s*\(", item.text))
+        + r"\s*(?:\(|\[)", item.text))
     if len(_function_def_cache) < 20000:
         _function_def_cache[id(item)] = (item.text, item.name, result)
     return result
@@ -2688,7 +2692,8 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                 if item.id.split(":", 1)[-1].rsplit(".", 1)[-1] \
                         == item.name and not re.search(
                             r"(?m)^\s*(?:async\s+)?def\s+"
-                            + re.escape(item.name) + r"\s*\(",
+                            + re.escape(item.name)
+                            + r"\s*(?:\(|\[)",
                             item.text):
                     classes.setdefault(item.name, []).append(item)
             benign = {"object", "Generic", "Protocol", "ABC",
@@ -2862,8 +2867,9 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
                     r"(?m)^\s*([A-Za-z_][\w,\s]*?)"
                     r"(?::[^=\n]+)?=(?!=)", text):
                 bound |= {t.strip() for t in targets.split(",")}
-            for sig in re.findall(r"def\s+\w+\s*\(([^)]*)\)",
-                                  text, re.S):
+            for sig in re.findall(
+                    r"def\s+\w+\s*(?:\[[^\]]*\])?\s*\(([^)]*)\)",
+                    text, re.S):
                 for param in sig.split(","):
                     bound.add(param.strip().lstrip("*").split(
                         "=")[0].split(":")[0].strip())
