@@ -3311,6 +3311,64 @@ def test_unique_asserted_stub_low_score_identity():
     assert "test-named identity candidate" not in finding.reason, finding
 
 
+def test_assigned_result_assertion_is_criterion_symbol():
+    # Fresh7 chardet detect_magic: criterion tests used
+    # "result = detect_magic(data); assert result is not
+    # None; assert result.mime_type == x", which counted
+    # no criterion symbol; only direct is-None tests
+    # counted and those are intentional-noop form, so the
+    # stub gold was judged missing. Assigned-result
+    # assertions count; solely "assert result is None"
+    # does not.
+    code, tests = _items(
+        "pipeline.py",
+        "def run_pipeline(data):\n"
+        "    '''Pipeline stage for binary formats. Known "
+        "file signatures and magic numbers are checked "
+        "against the data here.'''\n"
+        "    words = 'check data known binary file magic numbers'\n"
+        "    return data, words\n"
+        "def detect_magic(data):\n    return None\n",
+        "def test_run_pipeline():\n"
+        "    assert run_pipeline(b'x') is not None\n"
+        "def test_detect_magic_known_formats():\n"
+        "    result = detect_magic(b'x')\n"
+        "    assert result is not None\n"
+        "    assert result.mime_type == 'application/pdf'\n")
+    assert criterion_symbols(tests[1]) == ["detect_magic"]
+    known_code, known_tests = _full_repo(code, tests)
+    req = _req("REQ-1 The system must check data for known "
+               "binary file magic numbers")
+    finding = decide(req, code, tests, known_code=known_code,
+                     known_tests=known_tests)
+    assert finding.axes == {
+        "trace": "supported", "consistency": "contradicted",
+        "test_obligation": "supported",
+        "contract_authority": "supported"}, finding
+    assert "detect_magic" in finding.reason, finding
+    # Control: assigned result asserted only is None is the
+    # no-op proof, not a criterion symbol.
+    _code, noop_tests = _items(
+        "pipeline.py", "",
+        "def test_detect_magic_no_match():\n"
+        "    result = detect_magic(b'x')\n"
+        "    assert result is None\n")
+    assert criterion_symbols(noop_tests[0]) == []
+    # Calling the assigned result, or checking dunder
+    # metadata, is not a result-value criterion (boltons
+    # update_wrapper sibling masked missing wraps on dev).
+    _code, call_tests = _items(
+        "pipeline.py", "",
+        "def test_update_wrapper_partial():\n"
+        "    fully_wrapped = update_wrapper(wrapper, func)\n"
+        "    assert fully_wrapped(1) == (1, 1)\n"
+        "def test_wraps_uninspectable_target():\n"
+        "    wrapped = update_wrapper(map, func)\n"
+        "    assert wrapped.__name__ == 'func'\n")
+    assert criterion_symbols(call_tests[0]) == []
+    assert criterion_symbols(call_tests[1]) == []
+
+
 def test_near_duplicate_docstring_sibling_not_identity():
     # Fresh dev3 22 Dec 2026: sibling docstring differing in
     # one token (domain vs local part) masked a stub gold;
@@ -3609,4 +3667,50 @@ def test_test_named_stub_beats_asserted_sibling_stub():
     assert finding.axes == {
         "trace": "supported", "consistency": "contradicted",
         "test_obligation": "supported",
+        "contract_authority": "supported"}, finding
+
+
+def test_referenced_variant_absent_is_missing_code():
+    # Fresh7b alembic/fire: untested exact sibling execute /
+    # _InfoBackup masked absent batch_execute / Info, which
+    # code still references (registration string, module
+    # qualifier) though no test asserts the absent symbol.
+    fillers = "".join(
+        f"def helper_{n}(x):\n    return x + {n}\n"
+        for n in range(55))
+    code, tests = _items(
+        "ops.py",
+        "def register():\n    return ('execute', 'batch_execute')\n"
+        "def execute(sql):\n"
+        "    '''Execute the given SQL using the current "
+        "migration context.'''\n"
+        "    return sql\n" + fillers,
+        "def test_other():\n    assert helper_1(1) == 2\n")
+    finding = decide(
+        _req("The system must execute the given SQL using "
+             "the current migration context"),
+        code, tests, known_code=code, known_tests=tests)
+    assert finding.axes == {
+        "trace": "contradicted",
+        "consistency": "contradicted",
+        "test_obligation": "contradicted",
+        "contract_authority": "supported"}, finding
+    # Control: quoted constraint name with the sibling token
+    # in the middle is not a missing variant; exact gold is
+    # present but untested (missing-test axes).
+    code, tests = _items(
+        "ops.py",
+        "def register():\n    return ('db_x2_execute_q',)\n"
+        "def execute(sql):\n"
+        "    '''Execute the given SQL using the current "
+        "migration context.'''\n"
+        "    return sql\n" + fillers,
+        "def test_other():\n    assert helper_1(1) == 2\n")
+    finding = decide(
+        _req("The system must execute the given SQL using "
+             "the current migration context"),
+        code, tests, known_code=code, known_tests=tests)
+    assert finding.axes == {
+        "trace": "supported", "consistency": "supported",
+        "test_obligation": "contradicted",
         "contract_authority": "supported"}, finding

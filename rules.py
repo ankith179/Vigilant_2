@@ -489,7 +489,8 @@ def _identity_candidates(item, plain_anywhere=False):
             return leaf
         return None
 
-    for root in _assertion_subtrees(tree):
+    assertion_roots = list(_assertion_subtrees(tree))
+    for root in assertion_roots:
         for node in ast.walk(root):
             if isinstance(node, ast.Call):
                 func = node.func
@@ -507,6 +508,82 @@ def _identity_candidates(item, plain_anywhere=False):
             elif isinstance(node, ast.Name) \
                     and isinstance(node.ctx, ast.Load):
                 accept(node.id, plain=True)
+    # Assigned-result assertions (fresh7 chardet
+    # detect_magic): "result = detect_magic(data); assert
+    # result is not None; assert result.mime_type == x"
+    # checks the callee exactly as a direct assertion call
+    # does, but only the direct "assert detect_magic(data)
+    # is None" tests were counted, and those are excluded
+    # as intentional-noop form, so the stub gold had no
+    # criterion test and was judged missing. A variable
+    # assigned from a call and then asserted on (other than
+    # solely "assert var is None", the no-op proof) makes
+    # the callee a criterion symbol. Locals/stdlib/skip
+    # guards in accept() still apply.
+    assigned = {}
+    for node in ast.walk(tree):
+        targets = []
+        value = None
+        if isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value:
+            targets, value = [node.target], node.value
+        if not isinstance(value, ast.Call):
+            continue
+        func = value.func
+        if isinstance(func, ast.Name):
+            callee, qualified = func.id, False
+        elif isinstance(func, ast.Attribute):
+            callee = qualified_leaf(func)
+            qualified = True
+        else:
+            continue
+        if not callee:
+            continue
+        for target in targets:
+            if isinstance(target, ast.Name):
+                assigned.setdefault(target.id, []).append(
+                    (callee, qualified))
+    for var, callees in assigned.items():
+        mentions = []
+        for root in assertion_roots:
+            if any(isinstance(n, ast.Name) and n.id == var
+                   and isinstance(n.ctx, ast.Load)
+                   for n in ast.walk(root)):
+                mentions.append(root)
+        if not mentions:
+            continue
+        def _qualifying(root):
+            # Result value/attribute check, not calling the
+            # result as a function (boltons fully_wrapped(1)
+            # == x proved update_wrapper sibling, masking
+            # missing wraps on dev) and not dunder metadata
+            # (wrapped.__name__ == 'g').
+            if isinstance(root, ast.Name) and root.id == var:
+                return True
+            if isinstance(root, ast.UnaryOp) \
+                    and isinstance(root.operand, ast.Name) \
+                    and root.operand.id == var:
+                return True
+            if not isinstance(root, ast.Compare):
+                return False
+            left = root.left
+            if isinstance(left, ast.Name) and left.id == var:
+                return not (
+                    len(root.ops) == 1
+                    and isinstance(root.ops[0], ast.Is)
+                    and len(root.comparators) == 1
+                    and isinstance(root.comparators[0],
+                                   ast.Constant)
+                    and root.comparators[0].value is None)
+            return isinstance(left, ast.Attribute) \
+                and isinstance(left.value, ast.Name) \
+                and left.value.id == var \
+                and not left.attr.startswith("__")
+        if not any(_qualifying(root) for root in mentions):
+            continue
+        for callee, qualified in callees:
+            accept(callee, plain=False, qualified=qualified)
     return found
 
 
@@ -1829,15 +1906,158 @@ def decide(requirement, code_items, test_items, threshold=ABSTAIN_THRESHOLD,
         """
         if "exact_variant_missing" in DISABLED_RULES:
             return None
-        for symbol in table["test_named"]:
-            if symbol == item.name \
-                    or symbol not in table["asserted_by"] \
+        # Property exact sibling (sanic protocol/debug):
+        # asserted ServerProtocol/set_debug are related
+        # names, not missing variants of a property.
+        if "@property" in item.text:
+            return None
+        # Fresh dev7b (22 Dec 2026): untested exact sibling
+        # execute/create_unique_constraint/_InfoBackup masked
+        # absent asserted batch_execute/
+        # batch_create_unique_constraint/Info. The absent
+        # symbol need not be test-named when one name's tokens
+        # contain the other's as a contiguous run with extra
+        # token(s) and the absent symbol is requirement
+        # relevant (or test-named, the original form).
+        item_tokens = words(item.name)
+        for symbol in table["asserted_by"]:
+            if symbol[:1].isupper() \
+                    or symbol == item.name \
                     or symbol in table["by_name"] \
                     or identity_exists(symbol):
                 continue
-            if item.name.startswith(symbol + "_") \
-                    or symbol.startswith(item.name + "_"):
+            tokens = words(symbol)
+            if not tokens or not item_tokens \
+                    or tokens == item_tokens:
+                continue
+            # Asserted absent variant must strictly contain
+            # sibling tokens unless test-named (original
+            # prefix form); shorter asserted tokens (get,
+            # literal) are ordinary calls inside missing-test
+            # gold (fresh7b alembic false fires).
+            if symbol in table["test_named"] \
+                    and len(tokens) < len(item_tokens):
+                # Original prefix form only (rstrip in
+                # rstrip_iter); suffix token hooks in
+                # deregister_hook is not a variant.
+                if item_tokens[:len(tokens)] != tokens:
+                    continue
+                short, long_ = tokens, item_tokens
+            elif len(tokens) > len(item_tokens):
+                short, long_ = item_tokens, tokens
+            else:
+                continue
+            # Prefixed variant only (batch_execute): item
+            # tokens are the suffix. Suffixed compounds
+            # (set_policy over set, check_call over check)
+            # are ordinary related names, not missing
+            # variants (dev requests false fires).
+            contained = long_[-len(short):] == short \
+                or (symbol in table["test_named"]
+                    and len(tokens) < len(item_tokens))
+            if not contained:
+                continue
+            # Variant itself must be requirement relevant:
+            # mssql_drop_check over check is a config option
+            # name, match 1/3, not a missing variant.
+            if symbol in table["test_named"] \
+                    or symbol_match(symbol, req_words) >= 0.5:
                 return symbol
+        # Referenced variant (fresh dev7b): absent gold has no
+        # asserting test, but code still references it in the
+        # exact sibling's file (register_operation string
+        # "batch_execute" beside execute) or through its
+        # module qualifier (inspectutils.Info( beside
+        # _InfoBackup). A dangling token-containment variant
+        # referenced that way is missing code, not sibling
+        # identity. Defined/external names fail open.
+        stem = item.path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        for chunk in known_code:
+            # Quoted registration names ("batch_execute") count
+            # corpus-wide; call references need same file or
+            # module qualifier (above).
+            # Prefilter: prefixed variant contains
+            # _<item name>; qualified variant needs stem.
+            if not re.search(
+                    r"[A-Za-z0-9]+_" + re.escape(item.name)
+                    + r"\b", chunk.text) \
+                    and (not stem
+                         or f"{stem}." not in chunk.text):
+                continue
+            # Docstring prose is not a reference
+            # (current_timestamp() in a MySQL docstring).
+            body = re.sub(
+                r"(?ms)^docstring .*?(?=^(?:calls |methods |"
+                r"attributes |bases |imports |def |class |@))",
+                "", chunk.text)
+            body = re.sub(
+                r"(?s)(def [^\n]*\n\s*)\"\"\".*?\"\"\"",
+                r"\1", body, count=1)
+            qualified = re.findall(
+                re.escape(stem)
+                + r"\.([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+                body) if stem else []
+            names = [(name, True) for name in qualified]
+            if chunk.path == item.path:
+                names += [(name, False) for name in re.findall(
+                    r"(?:\.|\b)([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+                    body)]
+            names += [(name, False) for name in re.findall(
+                r"['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]",
+                body)]
+            imported = {name.rsplit(".", 1)[-1]
+                        for line in chunk.text.splitlines()
+                        if line.startswith("imports ")
+                        for name in line.split()[1:]}
+            # Parser metadata: class chunk methods/calls lines
+            # list referenced names without quotes
+            # (CreateUniqueConstraintOp methods ... 
+            # batch_create_unique_constraint).
+            for line in chunk.text.splitlines():
+                if line.startswith(("methods ", "calls ")):
+                    names += [(name, False)
+                              for name in line.split()[1:]]
+            for symbol, is_qualified in names:
+                if symbol == item.name or len(symbol) < 3 \
+                        or symbol in table["by_name"] \
+                        or symbol in imported \
+                        or identity_exists(symbol):
+                    continue
+                tokens = words(symbol)
+                if not tokens or tokens == item_tokens:
+                    continue
+                # Same-file reference: absent variant must
+                # strictly contain the sibling tokens
+                # (batch_execute over execute); a shorter
+                # referenced token (get, literal) is ordinary
+                # code inside the gold, not a missing variant
+                # (fresh7b alembic missing-test false fires).
+                # Module-qualified reference may be shorter
+                # (inspectutils.Info over _InfoBackup).
+                if is_qualified and item.name.startswith("_"):
+                    # Private sibling (_InfoBackup) must not
+                    # mask public qualified variant (Info);
+                    # public sibling + shorter qualified call
+                    # (config.get) is ordinary code.
+                    short, long_ = sorted(
+                        (tokens, item_tokens), key=len)
+                elif is_qualified and len(tokens) > len(item_tokens):
+                    short, long_ = item_tokens, tokens
+                elif is_qualified:
+                    continue
+                elif len(tokens) > len(item_tokens):
+                    short, long_ = item_tokens, tokens
+                else:
+                    continue
+                # Prefixed variant only, as asserted form:
+                # item token in the middle (db_x2_check_q)
+                # or suffixed compound is not missing.
+                if (long_[-len(short):] == short
+                        and symbol_match(symbol, req_words) >= 0.5) \
+                        or (is_qualified
+                            and item.name.startswith("_")
+                            and long_[:len(short)] == short):
+                    return symbol
         return None
 
     def clear_exact_verdict():
